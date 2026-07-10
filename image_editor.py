@@ -9,11 +9,13 @@ Features:
 - Resize (exact or maintain aspect ratio)
 - Horizontal mirror (flip left-right)
 - Rotate in 90-degree increments
-- Make background transparent (color key with tolerance) — works on JPGs (converts to PNG) and existing PNGs
+- Make background transparent (color key with tolerance) — works on JPGs (converts to PNG) and opaque images
+- Already-transparent PNGs keep their alpha (color key is not re-applied)
 - Outline-aware mode: only key color connected to the image outside becomes transparent; fills inside outlines stay solid
 - Live preview of edits on selected/first image (side-by-side original vs edited)
 - Batch process all loaded images with same settings
 - Choose output folder, saves as .png (avoids overwrites with _1, _2 suffix)
+- Remembers last output folder between sessions
 
 Requirements (user side):
     pip install pillow numpy
@@ -26,6 +28,7 @@ Run:
 Author: Grok (built for Stephen Thomas)
 """
 
+import json
 import os
 import sys
 from collections import deque
@@ -42,6 +45,9 @@ try:
     DND_AVAILABLE = True
 except ImportError:
     DND_AVAILABLE = False
+
+# Persisted UI preferences (last output folder, etc.)
+SETTINGS_PATH = Path(__file__).resolve().parent / "tuna_settings.json"
 
 class JPGtoPNGEditor:
     # Subtle dark palette
@@ -76,7 +82,9 @@ class JPGtoPNGEditor:
         self.image_paths = []          # Full paths of loaded images
         self.rotation = 0              # Current rotation in degrees (0, 90, 180, 270)
         self.bg_color = (255, 255, 255)  # RGB background color to remove
-        self.preview_images = {}       # Keep PhotoImage refs alive
+        self.preview_images = {}       # Keep PhotoImage refs alive (full preview window)
+        self.mini_preview_photo = None  # PhotoImage ref for output-panel mini preview
+        self._mini_preview_after_id = None
 
         # Tkinter Variables
         self.mirror_var = tk.BooleanVar(value=False)
@@ -91,6 +99,8 @@ class JPGtoPNGEditor:
 
         self._setup_styles()
         self._build_ui()
+        self._wire_mini_preview_triggers()
+        self._load_settings()
 
         # Center window
         self.root.update_idletasks()
@@ -392,7 +402,8 @@ class JPGtoPNGEditor:
             text=(
                 "Only key-color areas connected to the outside of the image become transparent. "
                 "White (or key color) enclosed by an outline stays solid. "
-                "Raise tolerance if the background is noisy; lower it if interior white is vanishing."
+                "Raise tolerance if the background is noisy; lower it if interior white is vanishing. "
+                "PNGs that already have transparency keep their alpha (color key is skipped)."
             ),
             style='Hint.TLabel',
             wraplength=420,
@@ -452,6 +463,52 @@ class JPGtoPNGEditor:
             wraplength=260,
         ).pack(anchor=tk.W, fill=tk.X, pady=(16, 0))
 
+        # Mini live result preview (full-size available via Preview button / click)
+        mini_frame = ttk.LabelFrame(action_frame, text="  Result preview  ", padding=(10, 8))
+        mini_frame.pack(fill=tk.BOTH, expand=True, pady=(14, 0))
+
+        self.mini_preview_caption = ttk.Label(
+            mini_frame,
+            text="Load an image to see a live result preview",
+            style='Hint.TLabel',
+            wraplength=240,
+            justify=tk.LEFT,
+        )
+        self.mini_preview_caption.pack(anchor=tk.W, pady=(0, 6))
+
+        # Fixed display area so layout doesn't jump; checkerboard shown via image composite
+        self.mini_preview_canvas = tk.Canvas(
+            mini_frame,
+            width=240,
+            height=200,
+            bg=c['input_bg'],
+            highlightthickness=1,
+            highlightbackground=c['border'],
+            highlightcolor=c['accent'],
+            bd=0,
+            cursor='hand2',
+        )
+        self.mini_preview_canvas.pack(fill=tk.BOTH, expand=True)
+        self.mini_preview_canvas.bind('<Button-1>', lambda e: self.show_preview())
+        self.mini_preview_canvas.bind('<Configure>', self._on_mini_preview_configure)
+        self._mini_preview_img_id = None
+        self._mini_preview_placeholder_id = self.mini_preview_canvas.create_text(
+            120, 100,
+            text="No image loaded",
+            fill=c['text_muted'],
+            font=('Segoe UI', 9),
+            width=220,
+            justify=tk.CENTER,
+            tags='placeholder',
+        )
+
+        ttk.Label(
+            mini_frame,
+            text="Updates as you edit · click for full-size preview",
+            style='Hint.TLabel',
+            wraplength=240,
+        ).pack(anchor=tk.W, pady=(6, 0))
+
         # ========== STATUS BAR ==========
         status_bar = ttk.Frame(self.root, style='Card.TFrame', padding=(14, 8))
         status_bar.pack(fill=tk.X, side=tk.BOTTOM)
@@ -471,6 +528,159 @@ class JPGtoPNGEditor:
 
     def _on_tolerance_change(self, val):
         self.tol_value_label.config(text=str(int(float(val))))
+        self._schedule_mini_preview()
+
+    def _wire_mini_preview_triggers(self):
+        """Refresh the output-panel mini preview when settings or selection change."""
+        for var in (
+            self.mirror_var,
+            self.make_transparent_var,
+            self.protect_interior_var,
+            self.resize_w_var,
+            self.resize_h_var,
+        ):
+            var.trace_add('write', self._schedule_mini_preview)
+
+    def _schedule_mini_preview(self, *_args):
+        """Debounce mini preview rebuilds (esp. while dragging tolerance)."""
+        if self._mini_preview_after_id is not None:
+            try:
+                self.root.after_cancel(self._mini_preview_after_id)
+            except Exception:
+                pass
+        self._mini_preview_after_id = self.root.after(300, self._update_mini_preview)
+
+    def _preview_source_path(self):
+        """Selected image, or first in the list."""
+        if not self.image_paths:
+            return None
+        sel = self.listbox.curselection()
+        if sel:
+            idx = sel[0]
+            if 0 <= idx < len(self.image_paths):
+                return self.image_paths[idx]
+        return self.image_paths[0]
+
+    @staticmethod
+    def _make_checkerboard(size, cell=10, c1=(42, 43, 50), c2=(58, 59, 69)):
+        """RGBA checkerboard for visualizing transparency in previews."""
+        w, h = size
+        yy, xx = np.indices((h, w))
+        mask = ((xx // cell) + (yy // cell)) % 2 == 0
+        arr = np.empty((h, w, 3), dtype=np.uint8)
+        arr[mask] = c1
+        arr[~mask] = c2
+        return Image.fromarray(arr, mode='RGB').convert('RGBA')
+
+    def _fit_image(self, img, max_w, max_h):
+        w, h = img.size
+        if w <= 0 or h <= 0:
+            return img.copy()
+        scale = min(max_w / w, max_h / h, 1.0)
+        if scale < 1.0:
+            return img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+        return img.copy()
+
+    def _image_for_tk_display(self, img, max_w, max_h):
+        """Fit image and composite onto checkerboard so alpha is visible."""
+        fitted = self._fit_image(img.convert('RGBA'), max_w, max_h)
+        checker = self._make_checkerboard(fitted.size)
+        composited = Image.alpha_composite(checker, fitted).convert('RGB')
+        return composited
+
+    def _on_mini_preview_configure(self, event):
+        """Keep mini preview centered when the panel is resized."""
+        cw, ch = event.width, event.height
+        if self._mini_preview_img_id is not None:
+            self.mini_preview_canvas.coords(self._mini_preview_img_id, cw // 2, ch // 2)
+        if self.mini_preview_canvas.find_withtag('placeholder'):
+            self.mini_preview_canvas.coords('placeholder', cw // 2, ch // 2)
+            self.mini_preview_canvas.itemconfigure('placeholder', width=max(cw - 24, 100))
+
+    def _clear_mini_preview(self, message="No image loaded"):
+        c = self.COLORS
+        self.mini_preview_photo = None
+        self.mini_preview_canvas.delete('preview')
+        self._mini_preview_img_id = None
+        self.mini_preview_canvas.delete('placeholder')
+        cw = max(self.mini_preview_canvas.winfo_width(), 240)
+        ch = max(self.mini_preview_canvas.winfo_height(), 200)
+        self._mini_preview_placeholder_id = self.mini_preview_canvas.create_text(
+            cw // 2, ch // 2,
+            text=message,
+            fill=c['text_muted'],
+            font=('Segoe UI', 9),
+            width=max(cw - 24, 100),
+            justify=tk.CENTER,
+            tags='placeholder',
+        )
+        self.mini_preview_caption.config(text="Load an image to see a live result preview")
+
+    def _update_mini_preview(self):
+        """Render processed result into the output-panel mini preview."""
+        self._mini_preview_after_id = None
+        path = self._preview_source_path()
+        if not path:
+            self._clear_mini_preview("No image loaded")
+            return
+
+        try:
+            processed = self.process_image(path)
+            if processed is None:
+                self._clear_mini_preview("Could not process image")
+                return
+
+            # Use current canvas size when available
+            self.mini_preview_canvas.update_idletasks()
+            max_w = max(self.mini_preview_canvas.winfo_width() - 8, 120)
+            max_h = max(self.mini_preview_canvas.winfo_height() - 8, 100)
+
+            display = self._image_for_tk_display(processed, max_w, max_h)
+            photo = ImageTk.PhotoImage(display)
+            self.mini_preview_photo = photo  # prevent GC
+
+            self.mini_preview_canvas.delete('placeholder')
+            self.mini_preview_canvas.delete('preview')
+            cw = max(self.mini_preview_canvas.winfo_width(), 240)
+            ch = max(self.mini_preview_canvas.winfo_height(), 200)
+            self._mini_preview_img_id = self.mini_preview_canvas.create_image(
+                cw // 2, ch // 2, image=photo, anchor=tk.CENTER, tags='preview',
+            )
+
+            w, h = processed.size
+            name = os.path.basename(path)
+            if len(name) > 28:
+                name = name[:25] + "…"
+            self.mini_preview_caption.config(text=f"{name}  ·  {w}×{h} px")
+        except Exception as e:
+            self._clear_mini_preview(f"Preview error:\n{e}")
+
+    def _load_settings(self):
+        """Restore last-used preferences (output folder, etc.)."""
+        try:
+            if not SETTINGS_PATH.is_file():
+                return
+            with open(SETTINGS_PATH, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception:
+            return
+
+        out_dir = (data.get('output_dir') or '').strip()
+        if out_dir and os.path.isdir(out_dir):
+            self.output_dir_var.set(out_dir)
+            self.output_label.config(text=out_dir, style='Success.TLabel')
+
+    def _save_settings(self):
+        """Persist preferences for the next session."""
+        data = {
+            'output_dir': self.output_dir_var.get().strip(),
+        }
+        try:
+            with open(SETTINGS_PATH, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            # Non-fatal — editing should still work without settings write access
+            print(f"Could not save settings: {e}", file=sys.stderr)
 
     def update_color_swatch(self):
         hex_col = '#%02x%02x%02x' % self.bg_color
@@ -484,14 +694,17 @@ class JPGtoPNGEditor:
         if rgb:
             self.bg_color = tuple(int(c) for c in rgb)
             self.update_color_swatch()
+            self._schedule_mini_preview()
 
     def change_rotation(self, delta):
         self.rotation = (self.rotation + delta) % 360
         self.rot_label.config(text=f"{self.rotation}°")
+        self._schedule_mini_preview()
 
     def reset_rotation(self):
         self.rotation = 0
         self.rot_label.config(text="0°")
+        self._schedule_mini_preview()
 
     def load_images(self):
         files = filedialog.askopenfilenames(
@@ -516,8 +729,13 @@ class JPGtoPNGEditor:
         
         if added:
             self.status_var.set(f"{len(self.image_paths)} images loaded  ({added} new)")
+            # Select last added image for mini preview
+            self.listbox.selection_clear(0, tk.END)
+            self.listbox.selection_set(tk.END)
+            self.listbox.see(tk.END)
         else:
             self.status_var.set(f"{len(self.image_paths)} images loaded (no new images added)")
+        self._schedule_mini_preview()
 
     def on_file_drop(self, event):
         """Handle files dropped onto the listbox (requires tkinterdnd2)."""
@@ -541,8 +759,12 @@ class JPGtoPNGEditor:
             
             if added:
                 self.status_var.set(f"{len(self.image_paths)} images loaded ({added} added via drag & drop)")
+                self.listbox.selection_clear(0, tk.END)
+                self.listbox.selection_set(tk.END)
+                self.listbox.see(tk.END)
             elif files:
                 self.status_var.set(f"{len(self.image_paths)} images loaded (no new supported files dropped)")
+            self._schedule_mini_preview()
         except Exception as e:
             messagebox.showwarning("Drag & Drop Error", f"Could not process dropped files:\n{e}")
 
@@ -555,6 +777,7 @@ class JPGtoPNGEditor:
             self.listbox.delete(idx)
             del self.image_paths[idx]
         self.status_var.set(f"{len(self.image_paths)} images loaded")
+        self._schedule_mini_preview()
 
     def clear_images(self):
         if not self.image_paths:
@@ -563,10 +786,10 @@ class JPGtoPNGEditor:
             self.listbox.delete(0, tk.END)
             self.image_paths.clear()
             self.status_var.set("Ready — load JPG or PNG images to begin.")
+            self._clear_mini_preview("No image loaded")
 
     def on_list_select(self, event=None):
-        # Could auto-preview here, but user clicks Preview button instead
-        pass
+        self._schedule_mini_preview()
 
     def get_target_size(self, orig_w, orig_h):
         """Calculate target size based on entries. Returns (w, h) or (orig_w, orig_h)"""
@@ -796,6 +1019,36 @@ class JPGtoPNGEditor:
         out[:, :, 3] = np.clip(alpha_out, 0.0, 1.0) * 255.0
         return Image.fromarray(out.astype(np.uint8), mode='RGBA')
 
+    @staticmethod
+    def _has_existing_transparency(im):
+        """True if the image already has non-opaque pixels (respect this alpha)."""
+        # Palette transparency (before RGBA convert)
+        if im.mode == 'P' and 'transparency' in im.info:
+            return True
+        if im.mode in ('RGBA', 'LA'):
+            mn, mx = im.getchannel('A').getextrema()
+            return mn < 255
+        if im.mode == 'PA':
+            return True
+        # RGB with simple transparency key (rare for photos)
+        if im.mode in ('RGB', 'L') and 'transparency' in im.info:
+            return True
+        return False
+
+    @staticmethod
+    def _normalize_existing_alpha(im):
+        """Keep alpha as-is; zero RGB under fully transparent pixels for clean PNGs."""
+        if im.mode != 'RGBA':
+            im = im.convert('RGBA')
+        arr = np.array(im)
+        fully_clear = arr[:, :, 3] == 0
+        if np.any(fully_clear):
+            arr[fully_clear, 0] = 0
+            arr[fully_clear, 1] = 0
+            arr[fully_clear, 2] = 0
+            return Image.fromarray(arr, mode='RGBA')
+        return im
+
     def process_image(self, img_path):
         """Core processing pipeline. Returns PIL Image or None on error."""
         try:
@@ -804,37 +1057,51 @@ class JPGtoPNGEditor:
                 try:
                     im = ImageOps.exif_transpose(im)
                 except Exception:
-                    pass  # ImageOps may not be imported, fallback ok
-                
+                    pass
+
+                # Detect transparency before/after mode normalize
+                had_transparency = self._has_existing_transparency(im)
                 im = im.convert('RGBA')
-                
+                if not had_transparency:
+                    # convert() can introduce an opaque alpha channel — re-check
+                    had_transparency = self._has_existing_transparency(im)
+
                 # 1. Mirror
                 if self.mirror_var.get():
                     im = im.transpose(Image.FLIP_LEFT_RIGHT)
-                
-                # 2. Transparent background (color key) BEFORE resize/rotate resampling
-                # so LANCZOS blends real alpha instead of baking white into edges first.
-                if self.make_transparent_var.get():
-                    im = self.make_background_transparent(im, self.bg_color, self.tolerance_var.get())
-                
+
+                # 2. Transparency
+                # Already-transparent PNGs: keep alpha, do not color-key (that was
+                # turning fully-transparent black pixels into solid black).
+                want_key = self.make_transparent_var.get()
+                if had_transparency:
+                    im = self._normalize_existing_alpha(im)
+                elif want_key:
+                    # Color key only on fully opaque sources (JPG, opaque PNG, etc.)
+                    im = self.make_background_transparent(
+                        im, self.bg_color, self.tolerance_var.get()
+                    )
+
+                keep_alpha = had_transparency or want_key
+
                 # 3. Rotate (positive = CCW). Expand to keep all content.
                 rot = self.rotation % 360
                 if rot != 0:
-                    fillcolor = (0, 0, 0, 0) if self.make_transparent_var.get() else (255, 255, 255, 255)
-                    im = im.rotate(-rot, expand=True, fillcolor=fillcolor)  # -rot for intuitive CW feel on +90 button? Adjust as needed.
-                
+                    fillcolor = (0, 0, 0, 0) if keep_alpha else (255, 255, 255, 255)
+                    im = im.rotate(-rot, expand=True, fillcolor=fillcolor)
+
                 # 4. Resize (RGBA-aware; preserves soft transparent edges)
                 orig_w, orig_h = im.size
                 new_w, new_h = self.get_target_size(orig_w, orig_h)
                 if (new_w, new_h) != (orig_w, orig_h):
                     im = im.resize((new_w, new_h), Image.LANCZOS)
-                
-                # 5. If not keeping transparency, flatten onto white
-                if not self.make_transparent_var.get():
-                    if im.mode == 'RGBA':
-                        bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
-                        im = Image.alpha_composite(bg, im).convert('RGB')
-                
+
+                # 5. Flatten only when user does not want transparency and source
+                # was opaque. Never flatten an already-transparent PNG.
+                if not keep_alpha and im.mode == 'RGBA':
+                    bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
+                    im = Image.alpha_composite(bg, im).convert('RGB')
+
                 return im
         except Exception as e:
             print(f"Error processing {img_path}: {e}", file=sys.stderr)
@@ -876,16 +1143,8 @@ class JPGtoPNGEditor:
             orig = orig.convert('RGBA')
 
             MAX = 420
-
-            def fit(img):
-                w, h = img.size
-                scale = min(MAX / w, MAX / h, 1.0)
-                if scale < 1.0:
-                    return img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
-                return img.copy()
-
-            orig_fit = fit(orig)
-            proc_fit = fit(processed)
+            orig_fit = self._image_for_tk_display(orig, MAX, MAX)
+            proc_fit = self._image_for_tk_display(processed, MAX, MAX)
 
             self.preview_images['orig'] = ImageTk.PhotoImage(orig_fit)
             self.preview_images['proc'] = ImageTk.PhotoImage(proc_fit)
@@ -905,7 +1164,15 @@ class JPGtoPNGEditor:
             ttk.Label(right, image=self.preview_images['proc'], style='Surface.TLabel').pack(padx=4, pady=4)
 
             mirror_txt = "on" if self.mirror_var.get() else "off"
-            if self.make_transparent_var.get():
+            src_has_alpha = False
+            try:
+                with Image.open(path) as _src:
+                    src_has_alpha = self._has_existing_transparency(_src)
+            except Exception:
+                pass
+            if src_has_alpha:
+                trans_txt = "kept existing PNG alpha"
+            elif self.make_transparent_var.get():
                 interior = "protect interior" if self.protect_interior_var.get() else "global key"
                 trans_txt = f"transparent ({interior})"
             else:
@@ -925,10 +1192,17 @@ class JPGtoPNGEditor:
             messagebox.showerror("Preview Failed", str(e))
 
     def choose_output_dir(self):
-        directory = filedialog.askdirectory(title="Choose folder to save converted PNG files")
+        initial = self.output_dir_var.get().strip()
+        if not initial or not os.path.isdir(initial):
+            initial = None
+        directory = filedialog.askdirectory(
+            title="Choose folder to save converted PNG files",
+            initialdir=initial,
+        )
         if directory:
             self.output_dir_var.set(directory)
             self.output_label.config(text=directory, style='Success.TLabel')
+            self._save_settings()
 
     def save_all(self):
         if not self.image_paths:
@@ -947,6 +1221,9 @@ class JPGtoPNGEditor:
             except Exception as e:
                 messagebox.showerror("Folder Error", f"Could not create output folder:\n{e}")
                 return
+
+        # Remember folder even if user typed/restored it without re-picking
+        self._save_settings()
         
         total = len(self.image_paths)
         self.progress['maximum'] = total
