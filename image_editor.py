@@ -10,6 +10,7 @@ Features:
 - Horizontal mirror (flip left-right)
 - Rotate in 90-degree increments
 - Make background transparent (color key with tolerance) — works on JPGs (converts to PNG) and existing PNGs
+- Outline-aware mode: only key color connected to the image outside becomes transparent; fills inside outlines stay solid
 - Live preview of edits on selected/first image (side-by-side original vs edited)
 - Batch process all loaded images with same settings
 - Choose output folder, saves as .png (avoids overwrites with _1, _2 suffix)
@@ -26,12 +27,14 @@ Author: Grok (built for Stephen Thomas)
 """
 
 import os
+import sys
+from collections import deque
+from pathlib import Path
+
+import numpy as np
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, colorchooser
 from PIL import Image, ImageTk, ImageOps
-import numpy as np
-from pathlib import Path
-import sys
 
 # Optional drag & drop support (pip install tkinterdnd2)
 try:
@@ -41,30 +44,54 @@ except ImportError:
     DND_AVAILABLE = False
 
 class JPGtoPNGEditor:
+    # Subtle dark palette
+    COLORS = {
+        'bg': '#1a1b1f',
+        'surface': '#23242a',
+        'surface2': '#2c2d35',
+        'border': '#3a3b45',
+        'border_soft': '#32333c',
+        'text': '#e6e6ec',
+        'text_dim': '#9b9ba8',
+        'text_muted': '#6e6e7a',
+        'accent': '#6b8afd',
+        'accent_hover': '#849efd',
+        'accent_pressed': '#5570e0',
+        'accent_text': '#ffffff',
+        'input_bg': '#16171c',
+        'select_bg': '#3d4f8a',
+        'select_fg': '#ffffff',
+        'success': '#6bcf8e',
+        'trough': '#16171c',
+        'slider': '#6b8afd',
+    }
+
     def __init__(self, root):
         self.root = root
-        self.root.title("Image Editor & Batch Converter (JPG + PNG) — Drag & Drop Supported")
-        self.root.geometry("980x720")
-        self.root.minsize(900, 650)
-        
+        self.root.title("Tuna Image Editor")
+        self.root.geometry("1100x760")
+        self.root.minsize(960, 680)
+
         # State
         self.image_paths = []          # Full paths of loaded images
         self.rotation = 0              # Current rotation in degrees (0, 90, 180, 270)
         self.bg_color = (255, 255, 255)  # RGB background color to remove
         self.preview_images = {}       # Keep PhotoImage refs alive
-        
+
         # Tkinter Variables
         self.mirror_var = tk.BooleanVar(value=False)
         self.make_transparent_var = tk.BooleanVar(value=True)
+        # Keep key-color regions that are enclosed by outlines (e.g. white fill inside a character)
+        self.protect_interior_var = tk.BooleanVar(value=True)
         self.resize_w_var = tk.StringVar(value="")
         self.resize_h_var = tk.StringVar(value="")
         self.tolerance_var = tk.IntVar(value=25)
-        self.status_var = tk.StringVar(value="Ready. Load JPG images to begin.")
+        self.status_var = tk.StringVar(value="Ready — load JPG or PNG images to begin.")
         self.output_dir_var = tk.StringVar(value="")
-        
+
         self._setup_styles()
         self._build_ui()
-        
+
         # Center window
         self.root.update_idletasks()
         x = (self.root.winfo_screenwidth() // 2) - (self.root.winfo_width() // 2)
@@ -72,177 +99,373 @@ class JPGtoPNGEditor:
         self.root.geometry(f"+{x}+{y}")
 
     def _setup_styles(self):
+        c = self.COLORS
+        self.root.configure(bg=c['bg'])
+
         style = ttk.Style()
         try:
-            style.theme_use('clam')  # or 'vista' on Windows
-        except:
+            style.theme_use('clam')
+        except Exception:
             pass
-        style.configure('TButton', padding=6)
-        style.configure('Accent.TButton', font=('Segoe UI', 10, 'bold'))
-        style.configure('Title.TLabel', font=('Segoe UI', 14, 'bold'))
-        style.configure('Header.TLabel', font=('Segoe UI', 11, 'bold'))
+
+        font_ui = ('Segoe UI', 10)
+        font_ui_sm = ('Segoe UI', 9)
+        font_title = ('Segoe UI', 15, 'bold')
+        font_header = ('Segoe UI', 11, 'bold')
+        font_section = ('Segoe UI', 9, 'bold')
+        font_btn = ('Segoe UI', 10)
+        font_btn_accent = ('Segoe UI', 10, 'bold')
+
+        # Base surfaces
+        style.configure('.', background=c['bg'], foreground=c['text'],
+                        fieldbackground=c['input_bg'], bordercolor=c['border'],
+                        darkcolor=c['surface'], lightcolor=c['surface2'],
+                        troughcolor=c['trough'], font=font_ui)
+
+        style.configure('TFrame', background=c['bg'])
+        style.configure('Surface.TFrame', background=c['surface'])
+        style.configure('Card.TFrame', background=c['surface2'])
+
+        style.configure('TLabel', background=c['bg'], foreground=c['text'], font=font_ui)
+        style.configure('Surface.TLabel', background=c['surface'], foreground=c['text'])
+        style.configure('Title.TLabel', background=c['bg'], foreground=c['text'], font=font_title)
+        style.configure('Header.TLabel', background=c['surface'], foreground=c['text'], font=font_header)
+        style.configure('Muted.TLabel', background=c['surface'], foreground=c['text_dim'], font=font_ui_sm)
+        style.configure('Hint.TLabel', background=c['surface'], foreground=c['text_muted'], font=font_ui_sm)
+        style.configure('Status.TLabel', background=c['surface2'], foreground=c['text_dim'], font=font_ui_sm)
+        style.configure('Success.TLabel', background=c['surface'], foreground=c['success'], font=font_ui_sm)
+        style.configure('Dim.TLabel', background=c['bg'], foreground=c['text_dim'], font=font_ui_sm)
+
+        # Buttons — roomy padding so text is never clipped
+        style.configure('TButton', background=c['surface2'], foreground=c['text'],
+                        bordercolor=c['border'], lightcolor=c['surface2'], darkcolor=c['surface'],
+                        focuscolor=c['accent'], font=font_btn, padding=(14, 8))
+        style.map('TButton',
+                  background=[('active', c['border']), ('pressed', c['border_soft']),
+                              ('disabled', c['surface'])],
+                  foreground=[('disabled', c['text_muted'])],
+                  bordercolor=[('active', c['accent']), ('focus', c['accent'])])
+
+        style.configure('Accent.TButton', background=c['accent'], foreground=c['accent_text'],
+                        bordercolor=c['accent'], lightcolor=c['accent_hover'],
+                        darkcolor=c['accent_pressed'], font=font_btn_accent, padding=(16, 10))
+        style.map('Accent.TButton',
+                  background=[('active', c['accent_hover']), ('pressed', c['accent_pressed']),
+                              ('disabled', c['border'])],
+                  foreground=[('disabled', c['text_muted'])],
+                  bordercolor=[('active', c['accent_hover']), ('pressed', c['accent_pressed'])])
+
+        style.configure('Ghost.TButton', background=c['surface'], foreground=c['text'],
+                        bordercolor=c['border'], padding=(12, 7))
+        style.map('Ghost.TButton',
+                  background=[('active', c['surface2']), ('pressed', c['border_soft'])])
+
+        # Checkbuttons
+        style.configure('TCheckbutton', background=c['surface'], foreground=c['text'],
+                        font=font_ui, padding=(2, 4), focuscolor=c['surface'])
+        style.map('TCheckbutton',
+                  background=[('active', c['surface'])],
+                  foreground=[('active', c['text'])],
+                  indicatorcolor=[('selected', c['accent']), ('!selected', c['input_bg'])])
+
+        # Labelframes (cards)
+        style.configure('TLabelframe', background=c['surface'], foreground=c['text'],
+                        bordercolor=c['border'], lightcolor=c['border_soft'],
+                        darkcolor=c['border'], relief='solid', borderwidth=1)
+        style.configure('TLabelframe.Label', background=c['surface'], foreground=c['text_dim'],
+                        font=font_section)
+
+        # Inputs
+        style.configure('TEntry', fieldbackground=c['input_bg'], foreground=c['text'],
+                        insertcolor=c['text'], bordercolor=c['border'],
+                        lightcolor=c['border'], darkcolor=c['border'], padding=6)
+        style.map('TEntry',
+                  fieldbackground=[('focus', c['input_bg'])],
+                  bordercolor=[('focus', c['accent'])])
+
+        style.configure('TScale', background=c['surface'], troughcolor=c['trough'],
+                        bordercolor=c['border'], lightcolor=c['slider'], darkcolor=c['slider'])
+        style.configure('Horizontal.TScale', background=c['surface'], troughcolor=c['trough'])
+
+        style.configure('TScrollbar', background=c['surface2'], troughcolor=c['bg'],
+                        bordercolor=c['border'], arrowcolor=c['text_dim'],
+                        lightcolor=c['surface2'], darkcolor=c['surface2'])
+        style.map('TScrollbar',
+                  background=[('active', c['border']), ('pressed', c['accent'])])
+
+        style.configure('TProgressbar', background=c['accent'], troughcolor=c['trough'],
+                        bordercolor=c['border'], lightcolor=c['accent'], darkcolor=c['accent'],
+                        thickness=10)
+        style.configure('Horizontal.TProgressbar', background=c['accent'], troughcolor=c['trough'])
+
+        style.configure('TSeparator', background=c['border'])
+        style.configure('TPanedwindow', background=c['bg'])
+        style.configure('Sash', sashthickness=6, gripcount=0)
 
     def _build_ui(self):
-        # ========== TOP BAR ==========
-        top_frame = ttk.Frame(self.root, padding=(10, 8))
-        top_frame.pack(fill=tk.X)
-        
-        ttk.Label(top_frame, text="JPG → Transparent PNG Editor", style='Title.TLabel').pack(side=tk.LEFT)
-        
-        ttk.Button(top_frame, text="📂 Load JPG/PNG Images (Multi-select)", 
-                   command=self.load_images, style='Accent.TButton').pack(side=tk.RIGHT, padx=5)
-        ttk.Button(top_frame, text="🗑 Clear All", 
-                   command=self.clear_images).pack(side=tk.RIGHT, padx=5)
+        c = self.COLORS
 
-        # ========== MAIN CONTENT (3 columns) ==========
-        main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
-        main_pane.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        # Outer shell
+        shell = ttk.Frame(self.root, style='TFrame', padding=(14, 12, 14, 0))
+        shell.pack(fill=tk.BOTH, expand=True)
 
-        # ---- LEFT: Image List ----
-        list_frame = ttk.LabelFrame(main_pane, text="Loaded Images — Drag & Drop here too (JPG/PNG)", padding=8)
+        # ========== HEADER ==========
+        header = ttk.Frame(shell, style='TFrame')
+        header.pack(fill=tk.X, pady=(0, 12))
+
+        title_block = ttk.Frame(header, style='TFrame')
+        title_block.pack(side=tk.LEFT, fill=tk.Y)
+        ttk.Label(title_block, text="Tuna", style='Title.TLabel').pack(anchor=tk.W)
+        ttk.Label(title_block, text="Batch image editor  ·  JPG & PNG",
+                  style='Dim.TLabel').pack(anchor=tk.W, pady=(2, 0))
+
+        header_actions = ttk.Frame(header, style='TFrame')
+        header_actions.pack(side=tk.RIGHT)
+        ttk.Button(header_actions, text="Clear all", command=self.clear_images,
+                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(header_actions, text="Load images…", command=self.load_images,
+                   style='Accent.TButton').pack(side=tk.LEFT)
+
+        # ========== MAIN (3 columns) ==========
+        main_pane = ttk.PanedWindow(shell, orient=tk.HORIZONTAL)
+        main_pane.pack(fill=tk.BOTH, expand=True)
+
+        # ---- LEFT: Image list ----
+        list_frame = ttk.LabelFrame(main_pane, text="  Images  ", padding=(12, 10))
         main_pane.add(list_frame, weight=1)
-        
-        list_inner = ttk.Frame(list_frame)
+
+        drop_hint = "Drag & drop JPG/PNG here" if DND_AVAILABLE else "Use Load images to add files"
+        ttk.Label(list_frame, text=drop_hint, style='Hint.TLabel').pack(anchor=tk.W, pady=(0, 8))
+
+        list_inner = ttk.Frame(list_frame, style='Surface.TFrame')
         list_inner.pack(fill=tk.BOTH, expand=True)
-        
-        self.listbox = tk.Listbox(list_inner, selectmode=tk.EXTENDED, height=12,
-                                  font=('Consolas', 9), activestyle='dotbox')
+
+        self.listbox = tk.Listbox(
+            list_inner,
+            selectmode=tk.EXTENDED,
+            height=14,
+            font=('Segoe UI', 10),
+            activestyle='none',
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=c['border'],
+            highlightcolor=c['accent'],
+            bg=c['input_bg'],
+            fg=c['text'],
+            selectbackground=c['select_bg'],
+            selectforeground=c['select_fg'],
+            relief=tk.FLAT,
+            exportselection=False,
+        )
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.listbox.bind('<<ListboxSelect>>', self.on_list_select)
-        
-        # Drag & drop support (if tkinterdnd2 is available)
+
         if DND_AVAILABLE:
             try:
                 self.listbox.drop_target_register(DND_FILES)
                 self.listbox.dnd_bind('<<Drop>>', self.on_file_drop)
             except Exception:
-                pass  # silently ignore if registration fails
-        
+                pass
+
         scrollbar = ttk.Scrollbar(list_inner, orient=tk.VERTICAL, command=self.listbox.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y, padx=(4, 0))
         self.listbox.config(yscrollcommand=scrollbar.set)
-        
-        btns = ttk.Frame(list_frame)
-        btns.pack(fill=tk.X, pady=(6, 0))
-        ttk.Button(btns, text="Remove Selected", command=self.remove_selected).pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Button(btns, text="Clear List", command=self.clear_images).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4,0))
+
+        list_btns = ttk.Frame(list_frame, style='Surface.TFrame')
+        list_btns.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(list_btns, text="Remove selected", command=self.remove_selected,
+                   style='Ghost.TButton').pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ttk.Button(list_btns, text="Clear list", command=self.clear_images,
+                   style='Ghost.TButton').pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # ---- MIDDLE: Settings ----
-        settings_frame = ttk.LabelFrame(main_pane, text="Edit Settings (applied to ALL images)", padding=10)
+        settings_frame = ttk.LabelFrame(main_pane, text="  Edit settings  ", padding=(14, 12))
         main_pane.add(settings_frame, weight=2)
 
+        settings_scroll_host = ttk.Frame(settings_frame, style='Surface.TFrame')
+        settings_scroll_host.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(settings_scroll_host,
+                  text="Settings apply to every image in the list.",
+                  style='Hint.TLabel').pack(anchor=tk.W, pady=(0, 10))
+
         # Resize
-        res_frame = ttk.LabelFrame(settings_frame, text="Resize (optional)", padding=8)
-        res_frame.pack(fill=tk.X, pady=(0, 8))
-        
-        ttk.Label(res_frame, text="Width (px):").grid(row=0, column=0, sticky=tk.W, padx=4)
-        self.w_entry = ttk.Entry(res_frame, textvariable=self.resize_w_var, width=8)
-        self.w_entry.grid(row=0, column=1, padx=2)
-        
-        ttk.Label(res_frame, text="×  Height (px):").grid(row=0, column=2, sticky=tk.W, padx=4)
-        self.h_entry = ttk.Entry(res_frame, textvariable=self.resize_h_var, width=8)
-        self.h_entry.grid(row=0, column=3, padx=2)
-        
-        ttk.Label(res_frame, text="(Leave blank = keep original. Both = stretch. One = maintain aspect ratio)", 
-                  font=('Segoe UI', 8), foreground='#666').grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(4,0))
+        res_frame = ttk.LabelFrame(settings_scroll_host, text="  Resize  ", padding=(12, 10))
+        res_frame.pack(fill=tk.X, pady=(0, 10))
+        res_frame.columnconfigure(1, weight=1)
+        res_frame.columnconfigure(3, weight=1)
 
-        # Mirror & Rotate
-        trans_frame = ttk.LabelFrame(settings_frame, text="Transform", padding=8)
-        trans_frame.pack(fill=tk.X, pady=(0, 8))
-        
-        self.mirror_check = ttk.Checkbutton(trans_frame, text="Mirror Horizontally (flip left ↔ right)", 
-                                            variable=self.mirror_var)
-        self.mirror_check.pack(anchor=tk.W, pady=2)
-        
-        rot_frame = ttk.Frame(trans_frame)
-        rot_frame.pack(fill=tk.X, pady=4)
-        ttk.Label(rot_frame, text="Rotation:").pack(side=tk.LEFT)
-        self.rot_label = ttk.Label(rot_frame, text="0°", width=6, font=('Segoe UI', 10, 'bold'))
-        self.rot_label.pack(side=tk.LEFT, padx=6)
-        
-        ttk.Button(rot_frame, text="↺ -90°", command=lambda: self.change_rotation(-90)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(rot_frame, text="+90° ↻", command=lambda: self.change_rotation(90)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(rot_frame, text="Reset", command=self.reset_rotation).pack(side=tk.LEFT, padx=6)
+        ttk.Label(res_frame, text="Width (px)", style='Surface.TLabel').grid(
+            row=0, column=0, sticky=tk.W, padx=(0, 8), pady=2)
+        self.w_entry = ttk.Entry(res_frame, textvariable=self.resize_w_var, width=10)
+        self.w_entry.grid(row=0, column=1, sticky=tk.EW, padx=(0, 16), pady=2)
 
-        # Transparent Background
-        bg_frame = ttk.LabelFrame(settings_frame, text="Background to Transparent (PNG)", padding=8)
-        bg_frame.pack(fill=tk.X, pady=(0, 8))
-        
-        self.trans_check = ttk.Checkbutton(bg_frame, text="Make background transparent (color key → PNG with alpha)", 
-                                           variable=self.make_transparent_var)
-        self.trans_check.pack(anchor=tk.W)
-        
-        color_row = ttk.Frame(bg_frame)
-        color_row.pack(fill=tk.X, pady=4)
-        
-        ttk.Label(color_row, text="Background color:").pack(side=tk.LEFT)
-        self.color_canvas = tk.Canvas(color_row, width=28, height=22, bg='#FFFFFF', 
-                                      highlightthickness=1, highlightbackground='#333')
-        self.color_canvas.pack(side=tk.LEFT, padx=6)
+        ttk.Label(res_frame, text="Height (px)", style='Surface.TLabel').grid(
+            row=0, column=2, sticky=tk.W, padx=(0, 8), pady=2)
+        self.h_entry = ttk.Entry(res_frame, textvariable=self.resize_h_var, width=10)
+        self.h_entry.grid(row=0, column=3, sticky=tk.EW, pady=2)
+
+        ttk.Label(
+            res_frame,
+            text="Leave blank to keep original size.  One value keeps aspect ratio.  Both stretches.",
+            style='Hint.TLabel',
+            wraplength=420,
+            justify=tk.LEFT,
+        ).grid(row=1, column=0, columnspan=4, sticky=tk.EW, pady=(10, 0))
+
+        # Transform
+        trans_frame = ttk.LabelFrame(settings_scroll_host, text="  Transform  ", padding=(12, 10))
+        trans_frame.pack(fill=tk.X, pady=(0, 10))
+
+        self.mirror_check = ttk.Checkbutton(
+            trans_frame,
+            text="Mirror horizontally (flip left ↔ right)",
+            variable=self.mirror_var,
+        )
+        self.mirror_check.pack(anchor=tk.W, pady=(0, 8))
+
+        rot_row = ttk.Frame(trans_frame, style='Surface.TFrame')
+        rot_row.pack(fill=tk.X)
+
+        ttk.Label(rot_row, text="Rotation", style='Surface.TLabel').pack(side=tk.LEFT)
+        self.rot_label = ttk.Label(rot_row, text="0°", style='Header.TLabel', width=5)
+        self.rot_label.pack(side=tk.LEFT, padx=(10, 14))
+
+        ttk.Button(rot_row, text="−90°", command=lambda: self.change_rotation(-90),
+                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(rot_row, text="+90°", command=lambda: self.change_rotation(90),
+                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(rot_row, text="Reset", command=self.reset_rotation,
+                   style='Ghost.TButton').pack(side=tk.LEFT)
+
+        # Transparency
+        bg_frame = ttk.LabelFrame(settings_scroll_host, text="  Transparent background  ", padding=(12, 10))
+        bg_frame.pack(fill=tk.X, pady=(0, 10))
+
+        self.trans_check = ttk.Checkbutton(
+            bg_frame,
+            text="Make background transparent (color key → PNG alpha)",
+            variable=self.make_transparent_var,
+        )
+        self.trans_check.pack(anchor=tk.W, pady=(0, 6))
+
+        self.protect_check = ttk.Checkbutton(
+            bg_frame,
+            text="Keep key color inside outlines (characters, logos, etc.)",
+            variable=self.protect_interior_var,
+        )
+        self.protect_check.pack(anchor=tk.W, pady=(0, 10))
+
+        color_row = ttk.Frame(bg_frame, style='Surface.TFrame')
+        color_row.pack(fill=tk.X, pady=(0, 4))
+
+        ttk.Label(color_row, text="Key color", style='Surface.TLabel').pack(side=tk.LEFT)
+        self.color_canvas = tk.Canvas(
+            color_row, width=32, height=24, bg='#FFFFFF',
+            highlightthickness=1, highlightbackground=c['border'],
+            bd=0, relief=tk.FLAT, cursor='hand2',
+        )
+        self.color_canvas.pack(side=tk.LEFT, padx=(10, 10))
         self.color_canvas.bind("<Button-1>", lambda e: self.choose_bg_color())
-        
-        self.color_label = ttk.Label(color_row, text="RGB: (255, 255, 255)")
-        self.color_label.pack(side=tk.LEFT, padx=4)
-        
-        ttk.Button(color_row, text="Pick Color", command=self.choose_bg_color).pack(side=tk.LEFT, padx=6)
-        
-        tol_frame = ttk.Frame(bg_frame)
-        tol_frame.pack(fill=tk.X, pady=2)
-        ttk.Label(tol_frame, text="Tolerance (0-100):").pack(side=tk.LEFT)
-        self.tol_scale = ttk.Scale(tol_frame, from_=0, to=100, variable=self.tolerance_var, 
-                                   orient=tk.HORIZONTAL, length=180, command=self._on_tolerance_change)
-        self.tol_scale.pack(side=tk.LEFT, padx=6)
-        self.tol_value_label = ttk.Label(tol_frame, text="25", width=4)
-        self.tol_value_label.pack(side=tk.LEFT)
-        ttk.Label(tol_frame, text="(higher = more pixels become transparent)", 
-                  font=('Segoe UI', 8), foreground='#666').pack(side=tk.LEFT, padx=8)
 
-        # Preview button
-        preview_frame = ttk.Frame(settings_frame)
-        preview_frame.pack(fill=tk.X, pady=6)
-        ttk.Button(preview_frame, text="👁 Preview Changes on Selected / First Image (JPG or PNG)", 
-                   command=self.show_preview, style='Accent.TButton').pack(fill=tk.X, ipady=4)
+        self.color_label = ttk.Label(color_row, text="RGB (255, 255, 255)", style='Muted.TLabel')
+        self.color_label.pack(side=tk.LEFT, padx=(0, 10))
 
-        # ---- RIGHT: Output & Actions ----
-        action_frame = ttk.LabelFrame(main_pane, text="Output & Actions", padding=10)
+        ttk.Button(color_row, text="Pick color…", command=self.choose_bg_color,
+                   style='Ghost.TButton').pack(side=tk.LEFT)
+
+        # Tolerance on its own row so nothing overlaps
+        tol_label_row = ttk.Frame(bg_frame, style='Surface.TFrame')
+        tol_label_row.pack(fill=tk.X, pady=(12, 4))
+        ttk.Label(tol_label_row, text="Tolerance", style='Surface.TLabel').pack(side=tk.LEFT)
+        self.tol_value_label = ttk.Label(tol_label_row, text="25", style='Header.TLabel', width=4)
+        self.tol_value_label.pack(side=tk.LEFT, padx=(8, 0))
+
+        self.tol_scale = ttk.Scale(
+            bg_frame, from_=0, to=100, variable=self.tolerance_var,
+            orient=tk.HORIZONTAL, command=self._on_tolerance_change,
+        )
+        self.tol_scale.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(
+            bg_frame,
+            text=(
+                "Only key-color areas connected to the outside of the image become transparent. "
+                "White (or key color) enclosed by an outline stays solid. "
+                "Raise tolerance if the background is noisy; lower it if interior white is vanishing."
+            ),
+            style='Hint.TLabel',
+            wraplength=420,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+
+        # Preview
+        ttk.Button(
+            settings_scroll_host,
+            text="Preview selected image",
+            command=self.show_preview,
+            style='Accent.TButton',
+        ).pack(fill=tk.X, pady=(4, 0), ipady=2)
+
+        # ---- RIGHT: Output ----
+        action_frame = ttk.LabelFrame(main_pane, text="  Output  ", padding=(14, 12))
         main_pane.add(action_frame, weight=1)
 
-        ttk.Label(action_frame, text="Output Folder:", style='Header.TLabel').pack(anchor=tk.W)
-        
-        out_row = ttk.Frame(action_frame)
-        out_row.pack(fill=tk.X, pady=4)
-        self.output_label = ttk.Label(out_row, text="(not selected)", foreground='#888', wraplength=220)
-        self.output_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        
-        ttk.Button(action_frame, text="📁 Choose Output Folder", 
-                   command=self.choose_output_dir).pack(fill=tk.X, pady=2)
-        
-        ttk.Separator(action_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=8)
-        
-        # Progress
-        self.progress = ttk.Progressbar(action_frame, mode='determinate', length=200)
-        self.progress.pack(fill=tk.X, pady=4)
-        
-        self.convert_btn = ttk.Button(action_frame, text="🚀 CONVERT & SAVE ALL AS PNG", 
-                                      command=self.save_all, style='Accent.TButton')
-        self.convert_btn.pack(fill=tk.X, ipady=8, pady=6)
-        
-        ttk.Label(action_frame, text="All loaded images (JPG or PNG) will be processed with the current settings above.\n\n"
-                                     "• JPGs are converted to PNG\n"
-                                     "• PNGs stay as PNG (transparency preserved or updated)\n"
-                                     "• Resize / Mirror / Rotate applied\n"
-                                     "• Transparent background color-key (if enabled)\n"
-                                     "• Files named: originalname.png (or _1.png if exists)",
-                  font=('Segoe UI', 8), foreground='#555', justify=tk.LEFT, wraplength=240).pack(anchor=tk.W, pady=6)
+        ttk.Label(action_frame, text="Save folder", style='Header.TLabel').pack(anchor=tk.W)
+
+        self.output_label = ttk.Label(
+            action_frame,
+            text="No folder selected",
+            style='Muted.TLabel',
+            wraplength=260,
+            justify=tk.LEFT,
+        )
+        self.output_label.pack(anchor=tk.W, fill=tk.X, pady=(6, 10))
+
+        ttk.Button(action_frame, text="Choose folder…", command=self.choose_output_dir,
+                   style='Ghost.TButton').pack(fill=tk.X)
+
+        ttk.Separator(action_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=16)
+
+        self.progress = ttk.Progressbar(action_frame, mode='determinate')
+        self.progress.pack(fill=tk.X, pady=(0, 12))
+
+        self.convert_btn = ttk.Button(
+            action_frame,
+            text="Convert & save all as PNG",
+            command=self.save_all,
+            style='Accent.TButton',
+        )
+        self.convert_btn.pack(fill=tk.X, ipady=4)
+
+        ttk.Label(
+            action_frame,
+            text=(
+                "What this does\n\n"
+                "• JPG → PNG  (PNG stays PNG)\n"
+                "• Applies resize, mirror, rotate\n"
+                "• Optional transparent background\n"
+                "• Saves as name.png  (or name_1.png)"
+            ),
+            style='Hint.TLabel',
+            justify=tk.LEFT,
+            wraplength=260,
+        ).pack(anchor=tk.W, fill=tk.X, pady=(16, 0))
 
         # ========== STATUS BAR ==========
-        status_bar = ttk.Frame(self.root, relief=tk.SUNKEN, padding=(6, 3))
+        status_bar = ttk.Frame(self.root, style='Card.TFrame', padding=(14, 8))
         status_bar.pack(fill=tk.X, side=tk.BOTTOM)
-        ttk.Label(status_bar, textvariable=self.status_var, font=('Segoe UI', 9)).pack(side=tk.LEFT)
-        ttk.Label(status_bar, text="  |  Tip: Drag & drop JPG/PNG files or select in list for targeted preview", 
-                  font=('Segoe UI', 8), foreground='#666').pack(side=tk.RIGHT)
 
-        # Initial color swatch
+        self.status_label = ttk.Label(
+            status_bar,
+            textvariable=self.status_var,
+            style='Status.TLabel',
+            wraplength=1000,
+            justify=tk.LEFT,
+        )
+        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Initial swatch / tolerance label
         self.update_color_swatch()
         self.tol_value_label.config(text=str(self.tolerance_var.get()))
 
@@ -252,7 +475,8 @@ class JPGtoPNGEditor:
     def update_color_swatch(self):
         hex_col = '#%02x%02x%02x' % self.bg_color
         self.color_canvas.config(bg=hex_col)
-        self.color_label.config(text=f"RGB: {self.bg_color}")
+        r, g, b = self.bg_color
+        self.color_label.config(text=f"RGB ({r}, {g}, {b})")
 
     def choose_bg_color(self):
         initial = '#%02x%02x%02x' % self.bg_color
@@ -338,7 +562,7 @@ class JPGtoPNGEditor:
         if messagebox.askyesno("Clear List", "Remove all images from the list?"):
             self.listbox.delete(0, tk.END)
             self.image_paths.clear()
-            self.status_var.set("Ready. Load JPG images to begin.")
+            self.status_var.set("Ready — load JPG or PNG images to begin.")
 
     def on_list_select(self, event=None):
         # Could auto-preview here, but user clicks Preview button instead
@@ -367,16 +591,210 @@ class JPGtoPNGEditor:
             return max(1, int(orig_w * ratio)), th
         return orig_w, orig_h
 
-    def make_background_transparent(self, img, bg_rgb, tolerance):
-        """Use numpy for fast color keying to alpha=0"""
+    @staticmethod
+    def _dilate_bool(mask, iterations=1):
+        """4-connected boolean dilation (seals thin outline gaps)."""
+        out = mask.astype(bool, copy=True)
+        for _ in range(max(int(iterations), 0)):
+            m = out.copy()
+            out[1:, :] |= m[:-1, :]
+            out[:-1, :] |= m[1:, :]
+            out[:, 1:] |= m[:, :-1]
+            out[:, :-1] |= m[:, 1:]
+        return out
+
+    @staticmethod
+    def _flood_exterior(traversable):
+        """True for pixels reachable from the image border through traversable cells.
+
+        Uses 4-connected flood fill so diagonal-only gaps in an outline are less
+        likely to leak the background into enclosed white regions.
+        """
+        h, w = traversable.shape
+        exterior = np.zeros((h, w), dtype=np.uint8)
+        q = deque()
+
+        def seed(y, x):
+            if traversable[y, x] and not exterior[y, x]:
+                exterior[y, x] = 1
+                q.append(y * w + x)
+
+        for x in range(w):
+            seed(0, x)
+            seed(h - 1, x)
+        for y in range(1, h - 1):
+            seed(y, 0)
+            seed(y, w - 1)
+
+        while q:
+            i = q.popleft()
+            y, x = divmod(i, w)
+            if y > 0 and traversable[y - 1, x] and not exterior[y - 1, x]:
+                exterior[y - 1, x] = 1
+                q.append(i - w)
+            if y + 1 < h and traversable[y + 1, x] and not exterior[y + 1, x]:
+                exterior[y + 1, x] = 1
+                q.append(i + w)
+            if x > 0 and traversable[y, x - 1] and not exterior[y, x - 1]:
+                exterior[y, x - 1] = 1
+                q.append(i - 1)
+            if x + 1 < w and traversable[y, x + 1] and not exterior[y, x + 1]:
+                exterior[y, x + 1] = 1
+                q.append(i + 1)
+
+        return exterior.astype(bool)
+
+    @staticmethod
+    def _color_to_alpha_channels(rgb, bg):
+        """GIMP-style per-pixel alpha from key color (0..1), plus unmixed RGB."""
+        p = rgb
+        b = bg.reshape(3)
+        denom_hi = np.maximum(255.0 - b, 1e-6)
+        denom_lo = np.maximum(b, 1e-6)
+
+        a_ch = np.empty_like(p)
+        for c in range(3):
+            pc = p[:, :, c]
+            bc = b[c]
+            higher = (pc - bc) / denom_hi[c]
+            lower = (bc - pc) / denom_lo[c]
+            a_ch[:, :, c] = np.where(pc > bc, higher, np.where(pc < bc, lower, 0.0))
+
+        alpha = np.clip(np.max(a_ch, axis=2), 0.0, 1.0)
+        a_unmix = np.maximum(alpha, 1e-4)[:, :, np.newaxis]
+        fg = (rgb - (1.0 - a_unmix) * b.reshape(1, 1, 3)) / a_unmix
+        fg = np.clip(fg, 0.0, 255.0)
+        return alpha, fg
+
+    @staticmethod
+    def _unmix_with_alpha(rgb, bg, alpha):
+        """Recover foreground RGB assuming Observed = α·Fg + (1-α)·Bg."""
+        a = np.maximum(alpha, 1e-4)[:, :, np.newaxis]
+        fg = (rgb - (1.0 - a) * bg.reshape(1, 1, 3)) / a
+        return np.clip(fg, 0.0, 255.0)
+
+    def make_background_transparent(self, img, bg_rgb, tolerance, protect_interior=None):
+        """Remove a solid key color with soft edges; optionally protect interior fills.
+
+        When protect_interior is True (default UI option):
+          1. Treat non-key pixels (outlines / subject) as barriers.
+          2. Flood-fill from the image border through key-color regions only.
+          3. Make that exterior region transparent — white *inside* a closed outline
+             is not connected to the border, so it stays opaque.
+          4. On the anti-aliased rim, use Color-to-Alpha coverage + unmix so the
+             outline does not keep a milky white halo.
+
+        When protect_interior is False: global color-to-alpha (every near-key pixel
+        can become transparent, including interior whites).
+        """
+        if protect_interior is None:
+            protect_interior = bool(self.protect_interior_var.get())
+
         if img.mode != 'RGBA':
             img = img.convert('RGBA')
+
         arr = np.array(img, dtype=np.float32)  # (H, W, 4)
         rgb = arr[:, :, :3]
-        dist = np.sqrt(np.sum((rgb - np.array(bg_rgb, dtype=np.float32))**2, axis=2))
-        mask = dist <= tolerance
-        arr[mask, 3] = 0.0
-        return Image.fromarray(arr.astype(np.uint8), mode='RGBA')
+        bg = np.array(bg_rgb, dtype=np.float32).reshape(3)
+        dist = np.sqrt(np.sum((rgb - bg.reshape(1, 1, 3)) ** 2, axis=2))
+        tol = float(max(int(tolerance), 0))
+
+        cta_alpha, fg_cta = self._color_to_alpha_channels(rgb, bg)
+
+        if protect_interior:
+            # --- Outline-aware exterior keying ---
+            barrier = dist > max(tol, 0.5)
+            seal_iters = 1 if tol <= 40 else 2
+            barrier = self._dilate_bool(barrier, iterations=seal_iters)
+
+            exterior = self._flood_exterior(~barrier)
+
+            # Pull the cut slightly into anti-aliased fringe (mostly key-colored
+            # pixels stuck to the outline). Pure ink cores (high cta_alpha) stay.
+            soft_hi = (tol + max(tol * 0.65, 14.0)) if tol > 0 else 14.0
+            for _ in range(2):
+                halo = self._dilate_bool(exterior, iterations=1) & ~exterior
+                # Absorb weak / milky pixels; leave solid outline ink alone
+                absorb = halo & (cta_alpha < 0.88) & (dist < max(soft_hi * 1.35, 40.0))
+                # Very light fringe always goes (even if slightly above soft_hi)
+                absorb |= halo & (cta_alpha < 0.45)
+                exterior = exterior | absorb
+
+            alpha_out = np.ones(dist.shape, dtype=np.float32)
+            alpha_out[exterior] = 0.0
+
+            # Remaining rim next to the cut: coverage = Color-to-Alpha (not 1.0).
+            # Using max(cta, soft) previously kept fringe too opaque and milky.
+            rim = self._dilate_bool(exterior, iterations=2) & (alpha_out > 0)
+            if np.any(rim):
+                # True ink coverage on anti-aliased edges
+                rim_a = cta_alpha[rim].astype(np.float32)
+                # Nudge mid-tones down slightly to kill residual chalk halo
+                rim_a = np.power(np.clip(rim_a, 0.0, 1.0), 1.12)
+                # Fully transparent if almost no subject coverage
+                rim_a = np.where(rim_a < 0.06, 0.0, rim_a)
+                alpha_out[rim] = rim_a
+
+            # Choke: any low-coverage pixel still glued to transparency → clear
+            low_fringe = (
+                self._dilate_bool(alpha_out < 0.02, iterations=1)
+                & (alpha_out > 0)
+                & (alpha_out < 0.40)
+                & (cta_alpha < 0.55)
+            )
+            alpha_out[low_fringe] = 0.0
+
+            # Interior (including white enclosed by outlines) stays alpha 1.
+        else:
+            # --- Global color-to-alpha (no interior protection) ---
+            t = float(np.clip(int(tolerance), 0, 100)) / 100.0
+            thr_transparent = t * 0.35
+            thr_opaque = max(0.55 + (1.0 - t) * 0.35, thr_transparent + 0.08)
+            span = max(thr_opaque - thr_transparent, 1e-6)
+            alpha_out = np.clip((cta_alpha - thr_transparent) / span, 0.0, 1.0)
+            alpha_out = alpha_out * alpha_out * (3.0 - 2.0 * alpha_out)
+
+            if tol > 0:
+                soft_hi = tol + max(tol * 0.35, 6.0)
+                near = np.clip((dist - tol) / max(soft_hi - tol, 1e-6), 0.0, 1.0)
+                alpha_out = alpha_out * near
+
+        # --- Defringe / decontaminate edge colors ---
+        # Unmix with output alpha; prefer CTA unmix when it recovers a color farther
+        # from the key (stronger removal of milky fringe).
+        fg_out = self._unmix_with_alpha(rgb, bg, alpha_out)
+        use_partial = (alpha_out > 1e-6) & (alpha_out < 0.999)
+        dist_out = np.linalg.norm(fg_out - bg.reshape(1, 1, 3), axis=2)
+        dist_cta = np.linalg.norm(fg_cta - bg.reshape(1, 1, 3), axis=2)
+        pick_cta = use_partial & (dist_cta >= dist_out)
+        fg_best = np.where(pick_cta[:, :, np.newaxis], fg_cta, fg_out)
+
+        solid = alpha_out >= 1.0 - 1e-5
+        empty = alpha_out <= 1e-6
+        # Nearly-opaque pixels next to transparency still often hold bg bleed
+        near_clear = self._dilate_bool(alpha_out < 0.05, iterations=2) & (alpha_out >= 0.05)
+        decontaminate = (~solid) | near_clear
+
+        out_rgb = np.where(
+            empty[:, :, np.newaxis],
+            0.0,
+            np.where(decontaminate[:, :, np.newaxis], fg_best, rgb),
+        )
+
+        # Extra spill choke on rim: assume a bit more background than alpha suggests
+        spill = near_clear & (alpha_out > 0.5)
+        if np.any(spill):
+            boosted = np.clip(alpha_out * 0.82, 0.05, 1.0)
+            fg_boost = self._unmix_with_alpha(rgb, bg, boosted)
+            out_rgb = np.where(spill[:, :, np.newaxis], fg_boost, out_rgb)
+            alpha_out = np.where(spill, np.minimum(alpha_out, boosted), alpha_out)
+
+        out_rgb = np.where(alpha_out[:, :, np.newaxis] <= 1e-6, 0.0, out_rgb)
+
+        out = np.empty_like(arr)
+        out[:, :, :3] = np.clip(out_rgb, 0.0, 255.0)
+        out[:, :, 3] = np.clip(alpha_out, 0.0, 1.0) * 255.0
+        return Image.fromarray(out.astype(np.uint8), mode='RGBA')
 
     def process_image(self, img_path):
         """Core processing pipeline. Returns PIL Image or None on error."""
@@ -394,23 +812,25 @@ class JPGtoPNGEditor:
                 if self.mirror_var.get():
                     im = im.transpose(Image.FLIP_LEFT_RIGHT)
                 
-                # 2. Rotate (positive = CCW). Expand to keep all content.
+                # 2. Transparent background (color key) BEFORE resize/rotate resampling
+                # so LANCZOS blends real alpha instead of baking white into edges first.
+                if self.make_transparent_var.get():
+                    im = self.make_background_transparent(im, self.bg_color, self.tolerance_var.get())
+                
+                # 3. Rotate (positive = CCW). Expand to keep all content.
                 rot = self.rotation % 360
                 if rot != 0:
                     fillcolor = (0, 0, 0, 0) if self.make_transparent_var.get() else (255, 255, 255, 255)
                     im = im.rotate(-rot, expand=True, fillcolor=fillcolor)  # -rot for intuitive CW feel on +90 button? Adjust as needed.
                 
-                # 3. Resize
+                # 4. Resize (RGBA-aware; preserves soft transparent edges)
                 orig_w, orig_h = im.size
                 new_w, new_h = self.get_target_size(orig_w, orig_h)
                 if (new_w, new_h) != (orig_w, orig_h):
                     im = im.resize((new_w, new_h), Image.LANCZOS)
                 
-                # 4. Transparent background (color key)
-                if self.make_transparent_var.get():
-                    im = self.make_background_transparent(im, self.bg_color, self.tolerance_var.get())
-                else:
-                    # Composite on white to remove any alpha from rotation
+                # 5. If not keeping transparency, flatten onto white
+                if not self.make_transparent_var.get():
                     if im.mode == 'RGBA':
                         bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
                         im = Image.alpha_composite(bg, im).convert('RGB')
@@ -422,9 +842,9 @@ class JPGtoPNGEditor:
 
     def show_preview(self):
         if not self.image_paths:
-            messagebox.showwarning("No Images", "Please load at least one JPG image first.")
+            messagebox.showwarning("No Images", "Please load at least one JPG or PNG image first.")
             return
-        
+
         # Determine which image to preview
         sel = self.listbox.curselection()
         if sel:
@@ -433,64 +853,73 @@ class JPGtoPNGEditor:
         else:
             path = self.image_paths[0]
             idx = 0
-        
+
         processed = self.process_image(path)
         if processed is None:
             messagebox.showerror("Processing Error", f"Could not process image:\n{os.path.basename(path)}")
             return
-        
-        # Create preview window
+
+        c = self.COLORS
         win = tk.Toplevel(self.root)
-        win.title(f"Preview • {os.path.basename(path)}")
-        win.geometry("920x520")
+        win.title(f"Preview — {os.path.basename(path)}")
+        win.geometry("960x560")
+        win.minsize(720, 420)
+        win.configure(bg=c['bg'])
         win.transient(self.root)
-        
+
         try:
             orig = Image.open(path)
             try:
                 orig = ImageOps.exif_transpose(orig)
-            except:
+            except Exception:
                 pass
             orig = orig.convert('RGBA')
-            
-            # Fit both images to preview box
+
             MAX = 420
+
             def fit(img):
                 w, h = img.size
                 scale = min(MAX / w, MAX / h, 1.0)
                 if scale < 1.0:
                     return img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
                 return img.copy()
-            
+
             orig_fit = fit(orig)
             proc_fit = fit(processed)
-            
-            # PhotoImages - store to prevent GC
+
             self.preview_images['orig'] = ImageTk.PhotoImage(orig_fit)
             self.preview_images['proc'] = ImageTk.PhotoImage(proc_fit)
-            
-            container = ttk.Frame(win, padding=10)
+
+            container = ttk.Frame(win, padding=16)
             container.pack(fill=tk.BOTH, expand=True)
-            
-            # Original side
-            left = ttk.LabelFrame(container, text=f"Original  •  {orig.size[0]}×{orig.size[1]} px")
-            left.pack(side=tk.LEFT, padx=8, pady=4, fill=tk.BOTH, expand=True)
-            ttk.Label(left, image=self.preview_images['orig']).pack(padx=6, pady=6)
-            
-            # Edited side
-            right = ttk.LabelFrame(container, text=f"Edited Preview  •  {processed.size[0]}×{processed.size[1]} px")
-            right.pack(side=tk.LEFT, padx=8, pady=4, fill=tk.BOTH, expand=True)
-            ttk.Label(right, image=self.preview_images['proc']).pack(padx=6, pady=6)
-            
-            # Info footer
-            info = ttk.Frame(container)
-            info.pack(fill=tk.X, pady=(8, 0))
-            trans_text = "Transparent background ENABLED" if self.make_transparent_var.get() else "No transparency (solid background)"
-            ttk.Label(info, text=f"Settings: Mirror={self.mirror_var.get()}  |  Rotation={self.rotation}°  |  {trans_text}", 
-                      font=('Segoe UI', 9)).pack()
-            
-            ttk.Button(win, text="Close Preview Window", command=win.destroy).pack(pady=8)
-            
+
+            panels = ttk.Frame(container)
+            panels.pack(fill=tk.BOTH, expand=True)
+
+            left = ttk.LabelFrame(panels, text=f"  Original  ·  {orig.size[0]}×{orig.size[1]} px  ", padding=10)
+            left.pack(side=tk.LEFT, padx=(0, 10), fill=tk.BOTH, expand=True)
+            ttk.Label(left, image=self.preview_images['orig'], style='Surface.TLabel').pack(padx=4, pady=4)
+
+            right = ttk.LabelFrame(panels, text=f"  Edited  ·  {processed.size[0]}×{processed.size[1]} px  ", padding=10)
+            right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            ttk.Label(right, image=self.preview_images['proc'], style='Surface.TLabel').pack(padx=4, pady=4)
+
+            mirror_txt = "on" if self.mirror_var.get() else "off"
+            if self.make_transparent_var.get():
+                interior = "protect interior" if self.protect_interior_var.get() else "global key"
+                trans_txt = f"transparent ({interior})"
+            else:
+                trans_txt = "transparent bg off"
+            footer = ttk.Frame(container)
+            footer.pack(fill=tk.X, pady=(14, 0))
+            ttk.Label(
+                footer,
+                text=f"Mirror {mirror_txt}  ·  Rotation {self.rotation}°  ·  {trans_txt}",
+                style='Muted.TLabel',
+            ).pack(side=tk.LEFT)
+            ttk.Button(footer, text="Close", command=win.destroy,
+                       style='Ghost.TButton').pack(side=tk.RIGHT)
+
         except Exception as e:
             win.destroy()
             messagebox.showerror("Preview Failed", str(e))
@@ -499,11 +928,11 @@ class JPGtoPNGEditor:
         directory = filedialog.askdirectory(title="Choose folder to save converted PNG files")
         if directory:
             self.output_dir_var.set(directory)
-            self.output_label.config(text=directory, foreground='#006400')
+            self.output_label.config(text=directory, style='Success.TLabel')
 
     def save_all(self):
         if not self.image_paths:
-            messagebox.showwarning("No Images", "Load some JPG images first.")
+            messagebox.showwarning("No Images", "Load some JPG or PNG images first.")
             return
         
         out_dir = self.output_dir_var.get().strip()
