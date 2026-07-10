@@ -13,7 +13,8 @@ Features:
 - Already-transparent PNGs keep their alpha (color key is not re-applied)
 - Outline-aware mode: only key color connected to the image outside becomes transparent; fills inside outlines stay solid
 - Live preview of edits on selected/first image (side-by-side original vs edited)
-- Batch process all loaded images with same settings
+- Parallel batch convert (multi-core) with live progress
+- Faster PNG (default) or smaller optimized PNG toggle
 - Choose output folder, saves as .png (avoids overwrites with _1, _2 suffix)
 - Remembers last output folder between sessions
 
@@ -31,8 +32,12 @@ Author: Grok (built for Stephen Thomas)
 import json
 import os
 import sys
+import threading
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from queue import Empty, Queue
 
 import numpy as np
 import tkinter as tk
@@ -48,6 +53,136 @@ except ImportError:
 
 # Persisted UI preferences (last output folder, etc.)
 SETTINGS_PATH = Path(__file__).resolve().parent / "tuna_settings.json"
+
+# Cap workers so huge batches don't explode RAM (each worker holds full images).
+_MAX_BATCH_WORKERS = 8
+
+
+@dataclass(frozen=True)
+class BatchSettings:
+    """Picklable snapshot of edit options for worker processes."""
+    mirror: bool
+    make_transparent: bool
+    protect_interior: bool
+    bg_color: tuple  # (r, g, b)
+    tolerance: int
+    rotation: int
+    resize_w: str
+    resize_h: str
+    fast_png: bool
+
+
+def _target_size(orig_w, orig_h, w_str, h_str):
+    """Calculate target size from width/height entry strings."""
+    try:
+        tw = int(w_str) if str(w_str).strip() else 0
+        th = int(h_str) if str(h_str).strip() else 0
+    except ValueError:
+        return orig_w, orig_h
+
+    if tw <= 0 and th <= 0:
+        return orig_w, orig_h
+    if tw > 0 and th > 0:
+        return tw, th
+    if tw > 0:
+        ratio = tw / float(orig_w)
+        return tw, max(1, int(orig_h * ratio))
+    if th > 0:
+        ratio = th / float(orig_h)
+        return max(1, int(orig_w * ratio)), th
+    return orig_w, orig_h
+
+
+def process_image_core(img_path, settings: BatchSettings):
+    """Core processing pipeline (no Tk). Returns PIL Image or None on error."""
+    try:
+        with Image.open(img_path) as im:
+            try:
+                im = ImageOps.exif_transpose(im)
+            except Exception:
+                pass
+
+            had_transparency = JPGtoPNGEditor._has_existing_transparency(im)
+            im = im.convert('RGBA')
+            if not had_transparency:
+                had_transparency = JPGtoPNGEditor._has_existing_transparency(im)
+
+            if settings.mirror:
+                im = im.transpose(Image.FLIP_LEFT_RIGHT)
+
+            want_key = settings.make_transparent
+            if had_transparency:
+                im = JPGtoPNGEditor._normalize_existing_alpha(im)
+            elif want_key:
+                im = JPGtoPNGEditor.make_background_transparent(
+                    im,
+                    settings.bg_color,
+                    settings.tolerance,
+                    protect_interior=settings.protect_interior,
+                )
+
+            keep_alpha = had_transparency or want_key
+
+            rot = settings.rotation % 360
+            if rot != 0:
+                fillcolor = (0, 0, 0, 0) if keep_alpha else (255, 255, 255, 255)
+                im = im.rotate(-rot, expand=True, fillcolor=fillcolor)
+
+            orig_w, orig_h = im.size
+            new_w, new_h = _target_size(orig_w, orig_h, settings.resize_w, settings.resize_h)
+            if (new_w, new_h) != (orig_w, orig_h):
+                im = im.resize((new_w, new_h), Image.LANCZOS)
+
+            if not keep_alpha and im.mode == 'RGBA':
+                bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
+                im = Image.alpha_composite(bg, im).convert('RGB')
+
+            # Detach from context manager: copy pixels before file closes
+            return im.copy()
+    except Exception as e:
+        print(f"Error processing {img_path}: {e}", file=sys.stderr)
+        return None
+
+
+def _batch_worker(payload):
+    """Process one image and write PNG. Must be top-level for ProcessPoolExecutor.
+
+    payload: (src_path, out_path, settings_dict)
+    returns: dict with ok, name, error
+    """
+    src_path, out_path, settings_dict = payload
+    name = os.path.basename(src_path)
+    try:
+        settings = BatchSettings(**settings_dict)
+        processed = process_image_core(src_path, settings)
+        if processed is None:
+            return {'ok': False, 'name': name, 'error': 'processing failed'}
+
+        if settings.fast_png:
+            # Fast zlib, skip multi-pass optimize — typically much quicker, slightly larger files
+            processed.save(out_path, format='PNG', optimize=False, compress_level=1)
+        else:
+            processed.save(out_path, format='PNG', optimize=True)
+
+        return {'ok': True, 'name': name, 'error': None}
+    except Exception as e:
+        return {'ok': False, 'name': name, 'error': str(e)}
+
+
+def _unique_out_path(out_dir, base_name, reserved):
+    """Pick name.png / name_N.png that does not exist and is not already reserved."""
+    out_path = os.path.join(out_dir, f"{base_name}.png")
+    counter = 1
+    while out_path in reserved or os.path.exists(out_path):
+        out_path = os.path.join(out_dir, f"{base_name}_{counter}.png")
+        counter += 1
+    reserved.add(out_path)
+    return out_path
+
+
+def _batch_worker_count(job_count):
+    cpus = os.cpu_count() or 2
+    return max(1, min(cpus, job_count, _MAX_BATCH_WORKERS))
 
 class JPGtoPNGEditor:
     # Subtle dark palette
@@ -96,6 +231,13 @@ class JPGtoPNGEditor:
         self.tolerance_var = tk.IntVar(value=25)
         self.status_var = tk.StringVar(value="Ready — load JPG or PNG images to begin.")
         self.output_dir_var = tk.StringVar(value="")
+        # Default on: faster batch writes (slightly larger PNGs). Off = optimize=True.
+        self.fast_png_var = tk.BooleanVar(value=True)
+
+        # Batch convert state (background thread + process pool)
+        self._batch_queue = Queue()
+        self._batch_running = False
+        self._batch_after_id = None
 
         self._setup_styles()
         self._build_ui()
@@ -436,6 +578,19 @@ class JPGtoPNGEditor:
         ttk.Button(action_frame, text="Choose folder…", command=self.choose_output_dir,
                    style='Ghost.TButton').pack(fill=tk.X)
 
+        ttk.Checkbutton(
+            action_frame,
+            text="Faster PNG (slightly larger files)",
+            variable=self.fast_png_var,
+            command=self._save_settings,
+        ).pack(anchor=tk.W, pady=(12, 0))
+        ttk.Label(
+            action_frame,
+            text="Off = smaller files (slower). Batch uses multiple CPU cores either way.",
+            style='Hint.TLabel',
+            wraplength=260,
+        ).pack(anchor=tk.W, pady=(4, 0))
+
         ttk.Separator(action_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=16)
 
         self.progress = ttk.Progressbar(action_frame, mode='determinate')
@@ -456,6 +611,7 @@ class JPGtoPNGEditor:
                 "• JPG → PNG  (PNG stays PNG)\n"
                 "• Applies resize, mirror, rotate\n"
                 "• Optional transparent background\n"
+                "• Parallel multi-core convert\n"
                 "• Saves as name.png  (or name_1.png)"
             ),
             style='Hint.TLabel',
@@ -670,10 +826,14 @@ class JPGtoPNGEditor:
             self.output_dir_var.set(out_dir)
             self.output_label.config(text=out_dir, style='Success.TLabel')
 
+        if 'fast_png' in data:
+            self.fast_png_var.set(bool(data.get('fast_png')))
+
     def _save_settings(self):
         """Persist preferences for the next session."""
         data = {
             'output_dir': self.output_dir_var.get().strip(),
+            'fast_png': bool(self.fast_png_var.get()),
         }
         try:
             with open(SETTINGS_PATH, 'w', encoding='utf-8') as f:
@@ -793,26 +953,25 @@ class JPGtoPNGEditor:
 
     def get_target_size(self, orig_w, orig_h):
         """Calculate target size based on entries. Returns (w, h) or (orig_w, orig_h)"""
-        w_str = self.resize_w_var.get().strip()
-        h_str = self.resize_h_var.get().strip()
-        
-        try:
-            tw = int(w_str) if w_str else 0
-            th = int(h_str) if h_str else 0
-        except ValueError:
-            return orig_w, orig_h
-        
-        if tw <= 0 and th <= 0:
-            return orig_w, orig_h
-        if tw > 0 and th > 0:
-            return tw, th  # exact stretch
-        if tw > 0:
-            ratio = tw / float(orig_w)
-            return tw, max(1, int(orig_h * ratio))
-        if th > 0:
-            ratio = th / float(orig_h)
-            return max(1, int(orig_w * ratio)), th
-        return orig_w, orig_h
+        return _target_size(
+            orig_w, orig_h,
+            self.resize_w_var.get().strip(),
+            self.resize_h_var.get().strip(),
+        )
+
+    def _snapshot_batch_settings(self) -> BatchSettings:
+        """Freeze current UI options for workers (and preview/process)."""
+        return BatchSettings(
+            mirror=bool(self.mirror_var.get()),
+            make_transparent=bool(self.make_transparent_var.get()),
+            protect_interior=bool(self.protect_interior_var.get()),
+            bg_color=tuple(int(c) for c in self.bg_color),
+            tolerance=int(self.tolerance_var.get()),
+            rotation=int(self.rotation) % 360,
+            resize_w=self.resize_w_var.get().strip(),
+            resize_h=self.resize_h_var.get().strip(),
+            fast_png=bool(self.fast_png_var.get()),
+        )
 
     @staticmethod
     def _dilate_bool(mask, iterations=1):
@@ -896,7 +1055,8 @@ class JPGtoPNGEditor:
         fg = (rgb - (1.0 - a) * bg.reshape(1, 1, 3)) / a
         return np.clip(fg, 0.0, 255.0)
 
-    def make_background_transparent(self, img, bg_rgb, tolerance, protect_interior=None):
+    @staticmethod
+    def make_background_transparent(img, bg_rgb, tolerance, protect_interior=True):
         """Remove a solid key color with soft edges; optionally protect interior fills.
 
         When protect_interior is True (default UI option):
@@ -910,9 +1070,6 @@ class JPGtoPNGEditor:
         When protect_interior is False: global color-to-alpha (every near-key pixel
         can become transparent, including interior whites).
         """
-        if protect_interior is None:
-            protect_interior = bool(self.protect_interior_var.get())
-
         if img.mode != 'RGBA':
             img = img.convert('RGBA')
 
@@ -922,21 +1079,21 @@ class JPGtoPNGEditor:
         dist = np.sqrt(np.sum((rgb - bg.reshape(1, 1, 3)) ** 2, axis=2))
         tol = float(max(int(tolerance), 0))
 
-        cta_alpha, fg_cta = self._color_to_alpha_channels(rgb, bg)
+        cta_alpha, fg_cta = JPGtoPNGEditor._color_to_alpha_channels(rgb, bg)
 
         if protect_interior:
             # --- Outline-aware exterior keying ---
             barrier = dist > max(tol, 0.5)
             seal_iters = 1 if tol <= 40 else 2
-            barrier = self._dilate_bool(barrier, iterations=seal_iters)
+            barrier = JPGtoPNGEditor._dilate_bool(barrier, iterations=seal_iters)
 
-            exterior = self._flood_exterior(~barrier)
+            exterior = JPGtoPNGEditor._flood_exterior(~barrier)
 
             # Pull the cut slightly into anti-aliased fringe (mostly key-colored
             # pixels stuck to the outline). Pure ink cores (high cta_alpha) stay.
             soft_hi = (tol + max(tol * 0.65, 14.0)) if tol > 0 else 14.0
             for _ in range(2):
-                halo = self._dilate_bool(exterior, iterations=1) & ~exterior
+                halo = JPGtoPNGEditor._dilate_bool(exterior, iterations=1) & ~exterior
                 # Absorb weak / milky pixels; leave solid outline ink alone
                 absorb = halo & (cta_alpha < 0.88) & (dist < max(soft_hi * 1.35, 40.0))
                 # Very light fringe always goes (even if slightly above soft_hi)
@@ -948,7 +1105,7 @@ class JPGtoPNGEditor:
 
             # Remaining rim next to the cut: coverage = Color-to-Alpha (not 1.0).
             # Using max(cta, soft) previously kept fringe too opaque and milky.
-            rim = self._dilate_bool(exterior, iterations=2) & (alpha_out > 0)
+            rim = JPGtoPNGEditor._dilate_bool(exterior, iterations=2) & (alpha_out > 0)
             if np.any(rim):
                 # True ink coverage on anti-aliased edges
                 rim_a = cta_alpha[rim].astype(np.float32)
@@ -960,7 +1117,7 @@ class JPGtoPNGEditor:
 
             # Choke: any low-coverage pixel still glued to transparency → clear
             low_fringe = (
-                self._dilate_bool(alpha_out < 0.02, iterations=1)
+                JPGtoPNGEditor._dilate_bool(alpha_out < 0.02, iterations=1)
                 & (alpha_out > 0)
                 & (alpha_out < 0.40)
                 & (cta_alpha < 0.55)
@@ -985,7 +1142,7 @@ class JPGtoPNGEditor:
         # --- Defringe / decontaminate edge colors ---
         # Unmix with output alpha; prefer CTA unmix when it recovers a color farther
         # from the key (stronger removal of milky fringe).
-        fg_out = self._unmix_with_alpha(rgb, bg, alpha_out)
+        fg_out = JPGtoPNGEditor._unmix_with_alpha(rgb, bg, alpha_out)
         use_partial = (alpha_out > 1e-6) & (alpha_out < 0.999)
         dist_out = np.linalg.norm(fg_out - bg.reshape(1, 1, 3), axis=2)
         dist_cta = np.linalg.norm(fg_cta - bg.reshape(1, 1, 3), axis=2)
@@ -995,7 +1152,7 @@ class JPGtoPNGEditor:
         solid = alpha_out >= 1.0 - 1e-5
         empty = alpha_out <= 1e-6
         # Nearly-opaque pixels next to transparency still often hold bg bleed
-        near_clear = self._dilate_bool(alpha_out < 0.05, iterations=2) & (alpha_out >= 0.05)
+        near_clear = JPGtoPNGEditor._dilate_bool(alpha_out < 0.05, iterations=2) & (alpha_out >= 0.05)
         decontaminate = (~solid) | near_clear
 
         out_rgb = np.where(
@@ -1008,7 +1165,7 @@ class JPGtoPNGEditor:
         spill = near_clear & (alpha_out > 0.5)
         if np.any(spill):
             boosted = np.clip(alpha_out * 0.82, 0.05, 1.0)
-            fg_boost = self._unmix_with_alpha(rgb, bg, boosted)
+            fg_boost = JPGtoPNGEditor._unmix_with_alpha(rgb, bg, boosted)
             out_rgb = np.where(spill[:, :, np.newaxis], fg_boost, out_rgb)
             alpha_out = np.where(spill, np.minimum(alpha_out, boosted), alpha_out)
 
@@ -1050,62 +1207,8 @@ class JPGtoPNGEditor:
         return im
 
     def process_image(self, img_path):
-        """Core processing pipeline. Returns PIL Image or None on error."""
-        try:
-            with Image.open(img_path) as im:
-                # Preserve EXIF orientation if present
-                try:
-                    im = ImageOps.exif_transpose(im)
-                except Exception:
-                    pass
-
-                # Detect transparency before/after mode normalize
-                had_transparency = self._has_existing_transparency(im)
-                im = im.convert('RGBA')
-                if not had_transparency:
-                    # convert() can introduce an opaque alpha channel — re-check
-                    had_transparency = self._has_existing_transparency(im)
-
-                # 1. Mirror
-                if self.mirror_var.get():
-                    im = im.transpose(Image.FLIP_LEFT_RIGHT)
-
-                # 2. Transparency
-                # Already-transparent PNGs: keep alpha, do not color-key (that was
-                # turning fully-transparent black pixels into solid black).
-                want_key = self.make_transparent_var.get()
-                if had_transparency:
-                    im = self._normalize_existing_alpha(im)
-                elif want_key:
-                    # Color key only on fully opaque sources (JPG, opaque PNG, etc.)
-                    im = self.make_background_transparent(
-                        im, self.bg_color, self.tolerance_var.get()
-                    )
-
-                keep_alpha = had_transparency or want_key
-
-                # 3. Rotate (positive = CCW). Expand to keep all content.
-                rot = self.rotation % 360
-                if rot != 0:
-                    fillcolor = (0, 0, 0, 0) if keep_alpha else (255, 255, 255, 255)
-                    im = im.rotate(-rot, expand=True, fillcolor=fillcolor)
-
-                # 4. Resize (RGBA-aware; preserves soft transparent edges)
-                orig_w, orig_h = im.size
-                new_w, new_h = self.get_target_size(orig_w, orig_h)
-                if (new_w, new_h) != (orig_w, orig_h):
-                    im = im.resize((new_w, new_h), Image.LANCZOS)
-
-                # 5. Flatten only when user does not want transparency and source
-                # was opaque. Never flatten an already-transparent PNG.
-                if not keep_alpha and im.mode == 'RGBA':
-                    bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
-                    im = Image.alpha_composite(bg, im).convert('RGB')
-
-                return im
-        except Exception as e:
-            print(f"Error processing {img_path}: {e}", file=sys.stderr)
-            return None
+        """Core processing pipeline using current UI settings. Returns PIL Image or None."""
+        return process_image_core(img_path, self._snapshot_batch_settings())
 
     def show_preview(self):
         if not self.image_paths:
@@ -1205,16 +1308,21 @@ class JPGtoPNGEditor:
             self._save_settings()
 
     def save_all(self):
+        if self._batch_running:
+            return
+
         if not self.image_paths:
             messagebox.showwarning("No Images", "Load some JPG or PNG images first.")
             return
-        
+
         out_dir = self.output_dir_var.get().strip()
         if not out_dir:
-            messagebox.showwarning("Output Folder Required", 
-                                   "Please choose an output folder before converting.")
+            messagebox.showwarning(
+                "Output Folder Required",
+                "Please choose an output folder before converting.",
+            )
             return
-        
+
         if not os.path.isdir(out_dir):
             try:
                 os.makedirs(out_dir, exist_ok=True)
@@ -1222,60 +1330,159 @@ class JPGtoPNGEditor:
                 messagebox.showerror("Folder Error", f"Could not create output folder:\n{e}")
                 return
 
-        # Remember folder even if user typed/restored it without re-picking
+        # Remember folder / PNG mode even if user restored them without re-picking
         self._save_settings()
-        
-        total = len(self.image_paths)
+
+        settings = self._snapshot_batch_settings()
+        settings_dict = asdict(settings)
+        # asdict may leave bg_color as list after JSON-like conversion; keep tuple for clarity
+        settings_dict['bg_color'] = tuple(settings.bg_color)
+
+        reserved = set()
+        jobs = []
+        for path in self.image_paths:
+            base_name = Path(path).stem
+            out_path = _unique_out_path(out_dir, base_name, reserved)
+            jobs.append((path, out_path, settings_dict))
+
+        total = len(jobs)
+        workers = _batch_worker_count(total)
+        mode = "fast PNG" if settings.fast_png else "optimized PNG"
+
+        self._batch_running = True
+        self._batch_ctx = {
+            'total': total,
+            'done': 0,
+            'success': 0,
+            'failed': [],
+            'out_dir': out_dir,
+            'workers': workers,
+        }
+
+        # Drain any stale queue events
+        while True:
+            try:
+                self._batch_queue.get_nowait()
+            except Empty:
+                break
+
         self.progress['maximum'] = total
         self.progress['value'] = 0
         self.convert_btn.config(state=tk.DISABLED)
-        self.status_var.set("Processing images...")
+        self.status_var.set(f"Starting batch — {workers} worker(s), {mode}…")
         self.root.update_idletasks()
-        
-        success_count = 0
-        failed = []
-        
-        for i, path in enumerate(self.image_paths):
-            base_name = Path(path).stem
-            out_path = os.path.join(out_dir, f"{base_name}.png")
-            
-            # Make unique filename if exists
-            counter = 1
-            original_out = out_path
-            while os.path.exists(out_path):
-                out_path = os.path.join(out_dir, f"{base_name}_{counter}.png")
-                counter += 1
-            
-            processed = self.process_image(path)
-            if processed:
+
+        thread = threading.Thread(
+            target=self._batch_thread_main,
+            args=(jobs, workers),
+            daemon=True,
+            name="tuna-batch-convert",
+        )
+        thread.start()
+        self._poll_batch_queue()
+
+    def _batch_thread_main(self, jobs, workers):
+        """Run process pool off the UI thread; push progress events to the queue."""
+        try:
+            # Single image: skip process spawn overhead
+            if len(jobs) == 1:
+                result = _batch_worker(jobs[0])
+                self._batch_queue.put(('progress', result))
+                self._batch_queue.put(('done', None))
+                return
+
+            with ProcessPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(_batch_worker, job) for job in jobs]
+                for fut in as_completed(futures):
+                    try:
+                        result = fut.result()
+                    except Exception as e:
+                        result = {'ok': False, 'name': '?', 'error': str(e)}
+                    self._batch_queue.put(('progress', result))
+            self._batch_queue.put(('done', None))
+        except Exception as e:
+            self._batch_queue.put(('error', str(e)))
+
+    def _poll_batch_queue(self):
+        """Apply batch progress on the UI thread."""
+        try:
+            while True:
                 try:
-                    processed.save(out_path, format='PNG', optimize=True)
-                    success_count += 1
-                except Exception as e:
-                    failed.append(f"{os.path.basename(path)} (save error: {e})")
-            else:
-                failed.append(os.path.basename(path))
-            
-            self.progress['value'] = i + 1
-            self.status_var.set(f"Processing {i+1} of {total}...")
-            self.root.update_idletasks()
-        
-        # Reset UI
+                    item = self._batch_queue.get_nowait()
+                except Empty:
+                    break
+
+                kind = item[0]
+                if kind == 'progress':
+                    result = item[1]
+                    ctx = self._batch_ctx
+                    ctx['done'] += 1
+                    if result.get('ok'):
+                        ctx['success'] += 1
+                    else:
+                        name = result.get('name') or 'unknown'
+                        err = result.get('error')
+                        ctx['failed'].append(f"{name} ({err})" if err else name)
+                    self.progress['value'] = ctx['done']
+                    self.status_var.set(
+                        f"Processing {ctx['done']} of {ctx['total']}… "
+                        f"({ctx['workers']} cores)"
+                    )
+                elif kind == 'done':
+                    self._finish_batch()
+                    return
+                elif kind == 'error':
+                    self._finish_batch(fatal_error=item[1])
+                    return
+        except Exception as e:
+            self._finish_batch(fatal_error=str(e))
+            return
+
+        if self._batch_running:
+            self._batch_after_id = self.root.after(50, self._poll_batch_queue)
+
+    def _finish_batch(self, fatal_error=None):
+        """Reset UI and show completion dialog after a batch run."""
+        self._batch_running = False
+        if self._batch_after_id is not None:
+            try:
+                self.root.after_cancel(self._batch_after_id)
+            except Exception:
+                pass
+            self._batch_after_id = None
+
+        ctx = getattr(self, '_batch_ctx', None) or {}
+        total = int(ctx.get('total') or 0)
+        success_count = int(ctx.get('success') or 0)
+        failed = list(ctx.get('failed') or [])
+        out_dir = ctx.get('out_dir') or ''
+
         self.progress['value'] = 0
         self.convert_btn.config(state=tk.NORMAL)
-        
-        # Report
-        if success_count == total:
+
+        if fatal_error:
+            messagebox.showerror(
+                "Batch Failed",
+                f"Conversion stopped with an error:\n{fatal_error}",
+            )
+            self.status_var.set("Batch failed.")
+            return
+
+        if success_count == total and total > 0:
             msg = f"✅ Success! All {total} images converted and saved to:\n{out_dir}"
-            # Note: unique naming with _N suffix happens automatically if filename conflict
             messagebox.showinfo("Batch Conversion Complete", msg)
         else:
-            msg = f"Converted {success_count} of {total} images.\n\nFailed files:\n" + "\n".join(failed[:8])
+            msg = (
+                f"Converted {success_count} of {total} images.\n\nFailed files:\n"
+                + "\n".join(failed[:8])
+            )
             if len(failed) > 8:
-                msg += f"\n... and {len(failed)-8} more."
+                msg += f"\n... and {len(failed) - 8} more."
             messagebox.showwarning("Partial Success", msg)
-        
-        self.status_var.set(f"Done. {success_count}/{total} PNG files saved to output folder.")
+
+        self.status_var.set(
+            f"Done. {success_count}/{total} PNG files saved to output folder."
+        )
 
     def run(self):
         self.root.mainloop()
