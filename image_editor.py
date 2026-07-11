@@ -365,8 +365,8 @@ class JPGtoPNGEditor:
     def __init__(self, root):
         self.root = root
         self.root.title("Tuna Image Editor")
-        self.root.geometry("1100x920")
-        self.root.minsize(960, 820)
+        # Initial size is applied in _fit_window_to_content() after the UI is built
+        # so the default open size includes every control (no bottom clipping).
 
         # State
         self.image_paths = []          # Full paths of loaded images
@@ -402,11 +402,42 @@ class JPGtoPNGEditor:
         self._build_ui()
         self._wire_mini_preview_triggers()
         self._load_settings()
+        self._fit_window_to_content()
 
-        # Center window
+    def _fit_window_to_content(self):
+        """Size and center the window so the full control layout is visible by default.
+
+        Uses the widget tree's requested size after layout, with a floor for the
+        two-column settings + output preview, then clamps to the screen so we
+        never open larger than the display (taskbar margin reserved).
+        """
         self.root.update_idletasks()
-        x = (self.root.winfo_screenwidth() // 2) - (self.root.winfo_width() // 2)
-        y = (self.root.winfo_screenheight() // 2) - (self.root.winfo_height() // 2)
+
+        need_w = self.root.winfo_reqwidth() + 24
+        need_h = self.root.winfo_reqheight() + 48
+        # Floors: wide enough for two settings columns; tall enough for
+        # alpha-recovery actions, convert button, mini preview, and status bar.
+        need_w = max(need_w, 1360)
+        need_h = max(need_h, 960)
+
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        max_w = max(sw - 48, 900)
+        max_h = max(sh - 96, 640)
+
+        win_w = min(need_w, max_w)
+        win_h = min(need_h, max_h)
+
+        # Keep a usable minimum so shrinking the window does not hide bottom controls
+        # immediately; still never above the actual window size.
+        min_w = min(max(1200, int(need_w * 0.88)), win_w)
+        min_h = min(max(900, int(need_h * 0.94)), win_h)
+        self.root.minsize(min_w, min_h)
+        self.root.geometry(f"{win_w}x{win_h}")
+
+        self.root.update_idletasks()
+        x = max(0, (sw - win_w) // 2)
+        y = max(0, (sh - win_h) // 2)
         self.root.geometry(f"+{x}+{y}")
 
     def _setup_styles(self):
@@ -516,8 +547,21 @@ class JPGtoPNGEditor:
     def _build_ui(self):
         c = self.COLORS
 
-        # Outer shell
-        shell = ttk.Frame(self.root, style='TFrame', padding=(14, 12, 14, 0))
+        # Status bar first (side=BOTTOM) so it always stays visible and does not
+        # compete with the expanding main shell for the last pixels of height.
+        status_bar = ttk.Frame(self.root, style='Card.TFrame', padding=(14, 8))
+        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+        self.status_label = ttk.Label(
+            status_bar,
+            textvariable=self.status_var,
+            style='Status.TLabel',
+            wraplength=1000,
+            justify=tk.LEFT,
+        )
+        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Outer shell fills remaining space above the status bar
+        shell = ttk.Frame(self.root, style='TFrame', padding=(14, 12, 14, 8))
         shell.pack(fill=tk.BOTH, expand=True)
 
         # ========== HEADER ==========
@@ -589,107 +633,123 @@ class JPGtoPNGEditor:
         ttk.Button(list_btns, text="Clear list", command=self.clear_images,
                    style='Ghost.TButton').pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # ---- MIDDLE: Settings ----
-        settings_frame = ttk.LabelFrame(main_pane, text="  Edit settings  ", padding=(14, 12))
-        main_pane.add(settings_frame, weight=2)
+        # ---- MIDDLE: Settings (two columns so height stays manageable) ----
+        settings_frame = ttk.LabelFrame(main_pane, text="  Edit settings  ", padding=(12, 10))
+        main_pane.add(settings_frame, weight=3)
 
-        settings_scroll_host = ttk.Frame(settings_frame, style='Surface.TFrame')
-        settings_scroll_host.pack(fill=tk.BOTH, expand=True)
+        settings_host = ttk.Frame(settings_frame, style='Surface.TFrame')
+        settings_host.pack(fill=tk.BOTH, expand=True)
+        settings_host.columnconfigure(0, weight=1, uniform='settings_cols')
+        settings_host.columnconfigure(1, weight=1, uniform='settings_cols')
+        settings_host.rowconfigure(1, weight=1)
 
-        ttk.Label(settings_scroll_host,
-                  text="Settings apply to every image in the list.",
-                  style='Hint.TLabel').pack(anchor=tk.W, pady=(0, 10))
+        ttk.Label(
+            settings_host,
+            text="Settings apply to every image in the list.  Geometry (resize / mirror / rotate) also applies after alpha recovery.",
+            style='Hint.TLabel',
+            wraplength=560,
+        ).grid(row=0, column=0, columnspan=2, sticky=tk.EW, pady=(0, 8))
 
+        # Hint wrap length for each settings column (updated on resize)
+        col_hint_wrap = 280
+
+        left_col = ttk.Frame(settings_host, style='Surface.TFrame')
+        left_col.grid(row=1, column=0, sticky=tk.NSEW, padx=(0, 6))
+        right_col = ttk.Frame(settings_host, style='Surface.TFrame')
+        right_col.grid(row=1, column=1, sticky=tk.NSEW, padx=(6, 0))
+
+        # ===== LEFT COLUMN: Resize + Transform + Color-key transparency =====
         # Resize
-        res_frame = ttk.LabelFrame(settings_scroll_host, text="  Resize  ", padding=(12, 10))
-        res_frame.pack(fill=tk.X, pady=(0, 10))
+        res_frame = ttk.LabelFrame(left_col, text="  Resize  ", padding=(10, 8))
+        res_frame.pack(fill=tk.X, pady=(0, 8))
         res_frame.columnconfigure(1, weight=1)
         res_frame.columnconfigure(3, weight=1)
 
-        ttk.Label(res_frame, text="Width (px)", style='Surface.TLabel').grid(
-            row=0, column=0, sticky=tk.W, padx=(0, 8), pady=2)
-        self.w_entry = ttk.Entry(res_frame, textvariable=self.resize_w_var, width=10)
-        self.w_entry.grid(row=0, column=1, sticky=tk.EW, padx=(0, 16), pady=2)
+        ttk.Label(res_frame, text="Width", style='Surface.TLabel').grid(
+            row=0, column=0, sticky=tk.W, padx=(0, 6), pady=2)
+        self.w_entry = ttk.Entry(res_frame, textvariable=self.resize_w_var, width=8)
+        self.w_entry.grid(row=0, column=1, sticky=tk.EW, padx=(0, 10), pady=2)
 
-        ttk.Label(res_frame, text="Height (px)", style='Surface.TLabel').grid(
-            row=0, column=2, sticky=tk.W, padx=(0, 8), pady=2)
-        self.h_entry = ttk.Entry(res_frame, textvariable=self.resize_h_var, width=10)
+        ttk.Label(res_frame, text="Height", style='Surface.TLabel').grid(
+            row=0, column=2, sticky=tk.W, padx=(0, 6), pady=2)
+        self.h_entry = ttk.Entry(res_frame, textvariable=self.resize_h_var, width=8)
         self.h_entry.grid(row=0, column=3, sticky=tk.EW, pady=2)
 
         ttk.Label(
             res_frame,
-            text="Leave blank to keep original size.  One value keeps aspect ratio.  Both stretches.",
+            text="Blank = original.  One value keeps aspect.  Both stretches.",
             style='Hint.TLabel',
-            wraplength=420,
+            wraplength=col_hint_wrap,
             justify=tk.LEFT,
-        ).grid(row=1, column=0, columnspan=4, sticky=tk.EW, pady=(10, 0))
+        ).grid(row=1, column=0, columnspan=4, sticky=tk.EW, pady=(8, 0))
 
         # Transform
-        trans_frame = ttk.LabelFrame(settings_scroll_host, text="  Transform  ", padding=(12, 10))
-        trans_frame.pack(fill=tk.X, pady=(0, 10))
+        trans_frame = ttk.LabelFrame(left_col, text="  Transform  ", padding=(10, 8))
+        trans_frame.pack(fill=tk.X, pady=(0, 8))
 
         self.mirror_check = ttk.Checkbutton(
             trans_frame,
-            text="Mirror horizontally (flip left ↔ right)",
+            text="Mirror horizontally",
             variable=self.mirror_var,
         )
-        self.mirror_check.pack(anchor=tk.W, pady=(0, 8))
+        self.mirror_check.pack(anchor=tk.W, pady=(0, 6))
 
         rot_row = ttk.Frame(trans_frame, style='Surface.TFrame')
         rot_row.pack(fill=tk.X)
 
         ttk.Label(rot_row, text="Rotation", style='Surface.TLabel').pack(side=tk.LEFT)
-        self.rot_label = ttk.Label(rot_row, text="0°", style='Header.TLabel', width=5)
-        self.rot_label.pack(side=tk.LEFT, padx=(10, 14))
+        self.rot_label = ttk.Label(rot_row, text="0°", style='Header.TLabel', width=4)
+        self.rot_label.pack(side=tk.LEFT, padx=(8, 10))
 
         ttk.Button(rot_row, text="−90°", command=lambda: self.change_rotation(-90),
-                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 6))
+                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(rot_row, text="+90°", command=lambda: self.change_rotation(90),
-                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 6))
+                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(rot_row, text="Reset", command=self.reset_rotation,
                    style='Ghost.TButton').pack(side=tk.LEFT)
 
-        # Transparency
-        bg_frame = ttk.LabelFrame(settings_scroll_host, text="  Transparent background  ", padding=(12, 10))
-        bg_frame.pack(fill=tk.X, pady=(0, 10))
+        # Transparency (color key)
+        bg_frame = ttk.LabelFrame(left_col, text="  Transparent background  ", padding=(10, 8))
+        bg_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 0))
 
         self.trans_check = ttk.Checkbutton(
             bg_frame,
-            text="Make background transparent (color key → PNG alpha)",
+            text="Make background transparent (color key)",
             variable=self.make_transparent_var,
         )
-        self.trans_check.pack(anchor=tk.W, pady=(0, 6))
+        self.trans_check.pack(anchor=tk.W, pady=(0, 4))
 
         self.protect_check = ttk.Checkbutton(
             bg_frame,
-            text="Keep key color inside outlines (characters, logos, etc.)",
+            text="Keep key color inside outlines",
             variable=self.protect_interior_var,
         )
-        self.protect_check.pack(anchor=tk.W, pady=(0, 10))
+        self.protect_check.pack(anchor=tk.W, pady=(0, 8))
 
         color_row = ttk.Frame(bg_frame, style='Surface.TFrame')
         color_row.pack(fill=tk.X, pady=(0, 4))
 
-        ttk.Label(color_row, text="Key color", style='Surface.TLabel').pack(side=tk.LEFT)
+        ttk.Label(color_row, text="Key", style='Surface.TLabel').pack(side=tk.LEFT)
         self.color_canvas = tk.Canvas(
-            color_row, width=32, height=24, bg='#FFFFFF',
+            color_row, width=28, height=22, bg='#FFFFFF',
             highlightthickness=1, highlightbackground=c['border'],
             bd=0, relief=tk.FLAT, cursor='hand2',
         )
-        self.color_canvas.pack(side=tk.LEFT, padx=(10, 10))
+        self.color_canvas.pack(side=tk.LEFT, padx=(8, 8))
         self.color_canvas.bind("<Button-1>", lambda e: self.choose_bg_color())
 
         self.color_label = ttk.Label(color_row, text="RGB (255, 255, 255)", style='Muted.TLabel')
-        self.color_label.pack(side=tk.LEFT, padx=(0, 8))
+        self.color_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Button(color_row, text="Pick from image", command=self.pick_color_from_image,
-                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(color_row, text="Custom…", command=self.choose_bg_color,
-                   style='Ghost.TButton').pack(side=tk.LEFT)
+        color_btns = ttk.Frame(bg_frame, style='Surface.TFrame')
+        color_btns.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(color_btns, text="Pick from image", command=self.pick_color_from_image,
+                   style='Ghost.TButton').pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(color_btns, text="Custom…", command=self.choose_bg_color,
+                   style='Ghost.TButton').pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # Tolerance on its own row so nothing overlaps
         tol_label_row = ttk.Frame(bg_frame, style='Surface.TFrame')
-        tol_label_row.pack(fill=tk.X, pady=(12, 4))
+        tol_label_row.pack(fill=tk.X, pady=(8, 2))
         ttk.Label(tol_label_row, text="Tolerance", style='Surface.TLabel').pack(side=tk.LEFT)
         self.tol_value_label = ttk.Label(tol_label_row, text="25", style='Header.TLabel', width=4)
         self.tol_value_label.pack(side=tk.LEFT, padx=(8, 0))
@@ -703,121 +763,121 @@ class JPGtoPNGEditor:
         ttk.Label(
             bg_frame,
             text=(
-                "Use Pick from image to sample the background color directly from the selected photo. "
-                "Only key-color areas connected to the outside of the image become transparent. "
-                "White (or key color) enclosed by an outline stays solid. "
-                "Raise tolerance if the background is noisy; lower it if interior white is vanishing. "
-                "PNGs that already have transparency keep their alpha (color key is skipped)."
+                "Pick the background from the photo. Outside-connected key color "
+                "becomes transparent; enclosed fills stay solid. Raise tolerance for "
+                "noisy BGs. Existing PNG alpha is kept (color key skipped)."
             ),
             style='Hint.TLabel',
-            wraplength=420,
+            wraplength=col_hint_wrap,
             justify=tk.LEFT,
         ).pack(anchor=tk.W)
 
-        # Dual-plate alpha recovery
+        # ===== RIGHT COLUMN: Dual-plate alpha recovery =====
         alpha_frame = ttk.LabelFrame(
-            settings_scroll_host,
-            text="  Alpha recovery (white + black plates)  ",
-            padding=(12, 10),
+            right_col,
+            text="  Alpha recovery (white + black)  ",
+            padding=(10, 8),
         )
-        alpha_frame.pack(fill=tk.X, pady=(0, 10))
+        alpha_frame.pack(fill=tk.BOTH, expand=True)
 
         ttk.Label(
             alpha_frame,
             text=(
-                "When you have the same graphic composited on pure white and pure black, "
-                "Tuna can solve for true per-pixel alpha (including soft anti-aliased edges). "
-                "More accurate than color key when both plates exist."
+                "Same graphic on pure white and pure black → true per-pixel alpha "
+                "(soft edges). More accurate than color key when both plates exist."
             ),
             style='Hint.TLabel',
-            wraplength=420,
+            wraplength=col_hint_wrap,
             justify=tk.LEFT,
-        ).pack(anchor=tk.W, pady=(0, 10))
+        ).pack(anchor=tk.W, pady=(0, 8))
 
-        # White plate row
+        # White plate
         white_row = ttk.Frame(alpha_frame, style='Surface.TFrame')
-        white_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(white_row, text="White BG", style='Surface.TLabel', width=10).pack(side=tk.LEFT)
+        white_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(white_row, text="White", style='Surface.TLabel', width=6).pack(side=tk.LEFT)
         self.alpha_white_label = ttk.Label(
-            white_row, text="(not set)", style='Muted.TLabel', width=22,
+            white_row, text="(not set)", style='Muted.TLabel',
         )
-        self.alpha_white_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        ttk.Button(
-            white_row, text="Selected", command=lambda: self._set_alpha_plate_from_selection('white'),
-            style='Ghost.TButton',
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            white_row, text="Browse…", command=lambda: self._browse_alpha_plate('white'),
-            style='Ghost.TButton',
-        ).pack(side=tk.LEFT)
+        self.alpha_white_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4))
 
-        # Black plate row
+        white_btns = ttk.Frame(alpha_frame, style='Surface.TFrame')
+        white_btns.pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(
+            white_btns, text="Selected", command=lambda: self._set_alpha_plate_from_selection('white'),
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(
+            white_btns, text="Browse…", command=lambda: self._browse_alpha_plate('white'),
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Black plate
         black_row = ttk.Frame(alpha_frame, style='Surface.TFrame')
-        black_row.pack(fill=tk.X, pady=(0, 8))
-        ttk.Label(black_row, text="Black BG", style='Surface.TLabel', width=10).pack(side=tk.LEFT)
+        black_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(black_row, text="Black", style='Surface.TLabel', width=6).pack(side=tk.LEFT)
         self.alpha_black_label = ttk.Label(
-            black_row, text="(not set)", style='Muted.TLabel', width=22,
+            black_row, text="(not set)", style='Muted.TLabel',
         )
-        self.alpha_black_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.alpha_black_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4))
+
+        black_btns = ttk.Frame(alpha_frame, style='Surface.TFrame')
+        black_btns.pack(fill=tk.X, pady=(0, 8))
         ttk.Button(
-            black_row, text="Selected", command=lambda: self._set_alpha_plate_from_selection('black'),
+            black_btns, text="Selected", command=lambda: self._set_alpha_plate_from_selection('black'),
             style='Ghost.TButton',
-        ).pack(side=tk.LEFT, padx=(0, 4))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(
-            black_row, text="Browse…", command=lambda: self._browse_alpha_plate('black'),
+            black_btns, text="Browse…", command=lambda: self._browse_alpha_plate('black'),
             style='Ghost.TButton',
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         alpha_btns = ttk.Frame(alpha_frame, style='Surface.TFrame')
-        alpha_btns.pack(fill=tk.X, pady=(0, 6))
+        alpha_btns.pack(fill=tk.X, pady=(0, 4))
         ttk.Button(
-            alpha_btns, text="Auto-pair from list", command=self.auto_pair_alpha_plates,
+            alpha_btns, text="Auto-pair", command=self.auto_pair_alpha_plates,
             style='Ghost.TButton',
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(
-            alpha_btns, text="Clear plates", command=self.clear_alpha_plates,
+            alpha_btns, text="Clear", command=self.clear_alpha_plates,
             style='Ghost.TButton',
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(
-            alpha_btns, text="Preview recovery", command=self.show_alpha_recovery_preview,
+            alpha_btns, text="Preview α", command=self.show_alpha_recovery_preview,
             style='Ghost.TButton',
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        alpha_save_row = ttk.Frame(alpha_frame, style='Surface.TFrame')
-        alpha_save_row.pack(fill=tk.X, pady=(4, 6))
         ttk.Button(
-            alpha_save_row,
+            alpha_frame,
             text="Recover alpha & save PNG",
             command=self.save_alpha_recovery,
             style='Accent.TButton',
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=1)
+        ).pack(fill=tk.X, pady=(4, 4), ipady=1)
         ttk.Button(
-            alpha_save_row,
+            alpha_frame,
             text="Save all paired plates",
             command=self.save_all_alpha_pairs,
             style='Ghost.TButton',
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=1)
+        ).pack(fill=tk.X, pady=(0, 6))
 
         ttk.Label(
             alpha_frame,
             text=(
-                "Tips: plates should be the same size and perfectly aligned. "
-                "Name pairs like logo_white.png + logo_black.png for Auto-pair. "
-                "Resize / mirror / rotate from above are applied after recovery. "
-                "Color-key settings are ignored for this path."
+                "Plates must match size & alignment. Name pairs logo_white + logo_black "
+                "for Auto-pair. Geometry from the left column is applied after recovery; "
+                "color-key settings are ignored here."
             ),
             style='Hint.TLabel',
-            wraplength=420,
+            wraplength=col_hint_wrap,
             justify=tk.LEFT,
         ).pack(anchor=tk.W)
 
-        # Preview
+        # Preview spans both settings columns
         ttk.Button(
-            settings_scroll_host,
+            settings_host,
             text="Preview selected image",
             command=self.show_preview,
             style='Accent.TButton',
-        ).pack(fill=tk.X, pady=(4, 0), ipady=2)
+        ).grid(row=2, column=0, columnspan=2, sticky=tk.EW, pady=(10, 0), ipady=2)
 
         # ---- RIGHT: Output ----
         action_frame = ttk.LabelFrame(main_pane, text="  Output  ", padding=(14, 12))
@@ -924,19 +984,6 @@ class JPGtoPNGEditor:
             style='Hint.TLabel',
             wraplength=240,
         ).pack(anchor=tk.W, pady=(6, 0))
-
-        # ========== STATUS BAR ==========
-        status_bar = ttk.Frame(self.root, style='Card.TFrame', padding=(14, 8))
-        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
-
-        self.status_label = ttk.Label(
-            status_bar,
-            textvariable=self.status_var,
-            style='Status.TLabel',
-            wraplength=1000,
-            justify=tk.LEFT,
-        )
-        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Initial swatch / tolerance label
         self.update_color_swatch()
