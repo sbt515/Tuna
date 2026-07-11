@@ -37,7 +37,7 @@ On first run it will check for Pillow and NumPy.
      - Blank → keep original size
    - **Mirror Horizontally** checkbox
    - **Rotation** buttons (+90° / -90° / Reset)
-   - **Make background transparent** + color picker + tolerance slider (higher = removes more similar shades). This works on both JPGs and PNGs.
+   - **Make background transparent** + **Pick from image** (eyedropper on the selected photo) or Custom color dialog + tolerance slider (higher = removes more similar shades). This works on both JPGs and PNGs.
 3. Click **Preview Changes on Selected / First Image** to see a live before/after comparison (exact output shown).
 4. Choose **Output Folder**.
 5. Click the big **CONVERT & SAVE ALL AS PNG** button.
@@ -54,7 +54,7 @@ On first run it will check for Pillow and NumPy.
 
 ## Tips for Best Transparent Results
 
-- Use the color picker to sample the dominant background color from your photo.
+- Use **Pick from image** to click the background on your selected photo and set the key color.
 - Start with Tolerance ~20-40 and increase until unwanted background disappears without eating into the subject.
 - Preview often — the preview uses the exact same pipeline as the final save.
 

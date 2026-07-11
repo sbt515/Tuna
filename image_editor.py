@@ -10,6 +10,7 @@ Features:
 - Horizontal mirror (flip left-right)
 - Rotate in 90-degree increments
 - Make background transparent (color key with tolerance) — works on JPGs (converts to PNG) and opaque images
+- Pick key color from the selected image (eyedropper) or via system color dialog
 - Already-transparent PNGs keep their alpha (color key is not re-applied)
 - Outline-aware mode: only key color connected to the image outside becomes transparent; fills inside outlines stay solid
 - Live preview of edits on selected/first image (side-by-side original vs edited)
@@ -210,8 +211,8 @@ class JPGtoPNGEditor:
     def __init__(self, root):
         self.root = root
         self.root.title("Tuna Image Editor")
-        self.root.geometry("1100x760")
-        self.root.minsize(960, 680)
+        self.root.geometry("1100x920")
+        self.root.minsize(960, 820)
 
         # State
         self.image_paths = []          # Full paths of loaded images
@@ -521,9 +522,11 @@ class JPGtoPNGEditor:
         self.color_canvas.bind("<Button-1>", lambda e: self.choose_bg_color())
 
         self.color_label = ttk.Label(color_row, text="RGB (255, 255, 255)", style='Muted.TLabel')
-        self.color_label.pack(side=tk.LEFT, padx=(0, 10))
+        self.color_label.pack(side=tk.LEFT, padx=(0, 8))
 
-        ttk.Button(color_row, text="Pick color…", command=self.choose_bg_color,
+        ttk.Button(color_row, text="Pick from image", command=self.pick_color_from_image,
+                   style='Ghost.TButton').pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(color_row, text="Custom…", command=self.choose_bg_color,
                    style='Ghost.TButton').pack(side=tk.LEFT)
 
         # Tolerance on its own row so nothing overlaps
@@ -542,6 +545,7 @@ class JPGtoPNGEditor:
         ttk.Label(
             bg_frame,
             text=(
+                "Use Pick from image to sample the background color directly from the selected photo. "
                 "Only key-color areas connected to the outside of the image become transparent. "
                 "White (or key color) enclosed by an outline stays solid. "
                 "Raise tolerance if the background is noisy; lower it if interior white is vanishing. "
@@ -848,13 +852,157 @@ class JPGtoPNGEditor:
         r, g, b = self.bg_color
         self.color_label.config(text=f"RGB ({r}, {g}, {b})")
 
+    def _set_bg_color(self, rgb):
+        """Set key color and refresh UI / live preview."""
+        self.bg_color = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+        self.update_color_swatch()
+        self._schedule_mini_preview()
+
     def choose_bg_color(self):
         initial = '#%02x%02x%02x' % self.bg_color
         rgb, hexval = colorchooser.askcolor(initialcolor=initial, title="Choose color to make transparent")
         if rgb:
-            self.bg_color = tuple(int(c) for c in rgb)
-            self.update_color_swatch()
-            self._schedule_mini_preview()
+            self._set_bg_color(rgb)
+
+    def pick_color_from_image(self):
+        """Eyedropper: click a pixel on the selected image to set the key color."""
+        path = self._preview_source_path()
+        if not path:
+            messagebox.showwarning(
+                "No Image",
+                "Load and select an image first, then pick a color from it.",
+            )
+            return
+
+        try:
+            with Image.open(path) as im:
+                try:
+                    im = ImageOps.exif_transpose(im)
+                except Exception:
+                    pass
+                # RGB for sampling; ignore alpha when reading background color
+                sample_img = im.convert('RGB')
+        except Exception as e:
+            messagebox.showerror("Could not open image", f"{os.path.basename(path)}\n{e}")
+            return
+
+        c = self.COLORS
+        win = tk.Toplevel(self.root)
+        win.title(f"Pick key color — {os.path.basename(path)}")
+        win.configure(bg=c['bg'])
+        win.transient(self.root)
+        win.grab_set()
+
+        # Fit large images to a comfortable picker size
+        max_w, max_h = 860, 560
+        orig_w, orig_h = sample_img.size
+        scale = min(max_w / orig_w, max_h / orig_h, 1.0)
+        disp_w = max(1, int(orig_w * scale))
+        disp_h = max(1, int(orig_h * scale))
+        if scale < 1.0:
+            display_img = sample_img.resize((disp_w, disp_h), Image.LANCZOS)
+        else:
+            display_img = sample_img
+
+        # Keep refs on the window so GC does not drop the PhotoImage
+        win._picker_photo = ImageTk.PhotoImage(display_img)
+        win._sample_rgb = sample_img  # full-res for accurate pixel reads
+        win._scale = scale
+        win._disp_w = disp_w
+        win._disp_h = disp_h
+
+        header = ttk.Frame(win, padding=(14, 12, 14, 6))
+        header.pack(fill=tk.X)
+        ttk.Label(
+            header,
+            text="Click anywhere on the image to sample the key color for transparency.",
+            style='Muted.TLabel',
+        ).pack(anchor=tk.W)
+
+        body = ttk.Frame(win, padding=(14, 4, 14, 8))
+        body.pack(fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(
+            body,
+            width=disp_w,
+            height=disp_h,
+            bg=c['input_bg'],
+            highlightthickness=1,
+            highlightbackground=c['border'],
+            highlightcolor=c['accent'],
+            cursor='crosshair',
+            bd=0,
+        )
+        canvas.pack()
+        canvas.create_image(0, 0, image=win._picker_photo, anchor=tk.NW)
+
+        # Live hover + selection feedback
+        info_row = ttk.Frame(win, padding=(14, 4, 14, 12))
+        info_row.pack(fill=tk.X)
+
+        hover_swatch = tk.Canvas(
+            info_row, width=28, height=20, bg='#000000',
+            highlightthickness=1, highlightbackground=c['border'], bd=0,
+        )
+        hover_swatch.pack(side=tk.LEFT, padx=(0, 8))
+        hover_label = ttk.Label(info_row, text="Hover to preview RGB", style='Muted.TLabel')
+        hover_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Button(info_row, text="Cancel", command=win.destroy,
+                   style='Ghost.TButton').pack(side=tk.RIGHT)
+
+        def _canvas_to_image_xy(event):
+            x = int(event.x / scale) if scale > 0 else event.x
+            y = int(event.y / scale) if scale > 0 else event.y
+            x = max(0, min(orig_w - 1, x))
+            y = max(0, min(orig_h - 1, y))
+            return x, y
+
+        def _pixel_at(event):
+            x, y = _canvas_to_image_xy(event)
+            return win._sample_rgb.getpixel((x, y))
+
+        def on_motion(event):
+            if event.x < 0 or event.y < 0 or event.x >= disp_w or event.y >= disp_h:
+                return
+            try:
+                r, g, b = _pixel_at(event)
+            except Exception:
+                return
+            hover_swatch.config(bg='#%02x%02x%02x' % (r, g, b))
+            hover_label.config(text=f"RGB ({r}, {g}, {b})  ·  click to use as key color")
+
+        def on_click(event):
+            if event.x < 0 or event.y < 0 or event.x >= disp_w or event.y >= disp_h:
+                return
+            try:
+                r, g, b = _pixel_at(event)
+            except Exception as e:
+                messagebox.showerror("Sample failed", str(e), parent=win)
+                return
+            self._set_bg_color((r, g, b))
+            # Ensure color-key transparency is on when user samples a background
+            if not self.make_transparent_var.get():
+                self.make_transparent_var.set(True)
+            self.status_var.set(
+                f"Key color set to RGB ({r}, {g}, {b}) from {os.path.basename(path)}"
+            )
+            win.destroy()
+
+        canvas.bind('<Motion>', on_motion)
+        canvas.bind('<Button-1>', on_click)
+
+        # Center over main window
+        win.update_idletasks()
+        try:
+            px = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_width()) // 2)
+            py = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - win.winfo_height()) // 2)
+            win.geometry(f"+{px}+{py}")
+        except Exception:
+            pass
+
+        win.focus_set()
+        canvas.focus_set()
 
     def change_rotation(self, delta):
         self.rotation = (self.rotation + delta) % 360
