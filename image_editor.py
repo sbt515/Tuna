@@ -37,7 +37,7 @@ import sys
 import threading
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from queue import Empty, Queue
 
@@ -95,8 +95,21 @@ def _target_size(orig_w, orig_h, w_str, h_str):
     return orig_w, orig_h
 
 
-def process_image_core(img_path, settings: BatchSettings):
-    """Core processing pipeline (no Tk). Returns PIL Image or None on error."""
+def _preview_resize_filter():
+    """Faster filter for interactive previews (LANCZOS reserved for final export)."""
+    try:
+        return Image.Resampling.BILINEAR
+    except AttributeError:
+        return Image.BILINEAR
+
+
+def process_image_core(img_path, settings: BatchSettings, max_work_edge=None):
+    """Core processing pipeline (no Tk). Returns PIL Image or None on error.
+
+    max_work_edge: if set, downscale before expensive ops (color-key / flood fill).
+    Used for live mini-previews so large photos stay responsive. Final export
+    always leaves this None for full quality.
+    """
     try:
         with Image.open(img_path) as im:
             try:
@@ -109,31 +122,61 @@ def process_image_core(img_path, settings: BatchSettings):
             if not had_transparency:
                 had_transparency = JPGtoPNGEditor._has_existing_transparency(im)
 
-            if settings.mirror:
+            # Fast path for UI preview: shrink early so color-key runs on ~0.5–1 MP max
+            work_settings = settings
+            if max_work_edge is not None:
+                max_work_edge = max(int(max_work_edge), 64)
+                full_w, full_h = im.size
+                long_edge = max(full_w, full_h)
+                if long_edge > max_work_edge:
+                    scale = max_work_edge / float(long_edge)
+                    im = im.resize(
+                        (max(1, int(full_w * scale)), max(1, int(full_h * scale))),
+                        _preview_resize_filter(),
+                    )
+                    # Scale absolute resize targets so proportions still match
+                    def _scale_dim(s):
+                        s = str(s or "").strip()
+                        if not s:
+                            return ""
+                        try:
+                            return str(max(1, int(round(int(s) * scale))))
+                        except ValueError:
+                            return s
+                    work_settings = replace(
+                        settings,
+                        resize_w=_scale_dim(settings.resize_w),
+                        resize_h=_scale_dim(settings.resize_h),
+                    )
+
+            if work_settings.mirror:
                 im = im.transpose(Image.FLIP_LEFT_RIGHT)
 
-            want_key = settings.make_transparent
+            want_key = work_settings.make_transparent
             if had_transparency:
                 im = JPGtoPNGEditor._normalize_existing_alpha(im)
             elif want_key:
                 im = JPGtoPNGEditor.make_background_transparent(
                     im,
-                    settings.bg_color,
-                    settings.tolerance,
-                    protect_interior=settings.protect_interior,
+                    work_settings.bg_color,
+                    work_settings.tolerance,
+                    protect_interior=work_settings.protect_interior,
                 )
 
             keep_alpha = had_transparency or want_key
 
-            rot = settings.rotation % 360
+            rot = work_settings.rotation % 360
             if rot != 0:
                 fillcolor = (0, 0, 0, 0) if keep_alpha else (255, 255, 255, 255)
                 im = im.rotate(-rot, expand=True, fillcolor=fillcolor)
 
             orig_w, orig_h = im.size
-            new_w, new_h = _target_size(orig_w, orig_h, settings.resize_w, settings.resize_h)
+            new_w, new_h = _target_size(
+                orig_w, orig_h, work_settings.resize_w, work_settings.resize_h,
+            )
             if (new_w, new_h) != (orig_w, orig_h):
-                im = im.resize((new_w, new_h), Image.LANCZOS)
+                filt = _preview_resize_filter() if max_work_edge is not None else Image.LANCZOS
+                im = im.resize((new_w, new_h), filt)
 
             if not keep_alpha and im.mode == 'RGBA':
                 bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
@@ -214,6 +257,76 @@ def _alpha_plate_base(stem):
         if lower.endswith(tag):
             return stem[: len(stem) - len(tag)], 'black'
     return stem, None
+
+
+def estimate_plate_background_luma(img_path, sample_max=256):
+    """Estimate background brightness (0–255) from corners + border pixels.
+
+    Dual-plate renders almost always leave pure white or pure black at the
+    corners and outer frame, so this is a reliable way to assign plates when
+    filenames are arbitrary.
+    """
+    with Image.open(img_path) as im:
+        try:
+            im = ImageOps.exif_transpose(im)
+        except Exception:
+            pass
+        im = im.convert('RGB')
+        w, h = im.size
+        if w < 2 or h < 2:
+            arr = np.asarray(im, dtype=np.float32)
+            return float(np.mean(0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]))
+
+        # Downscale for speed — only structure of the border matters
+        long_edge = max(w, h)
+        if long_edge > sample_max:
+            scale = sample_max / float(long_edge)
+            im = im.resize(
+                (max(2, int(w * scale)), max(2, int(h * scale))),
+                _preview_resize_filter(),
+            )
+
+        arr = np.asarray(im, dtype=np.float32)
+        h, w = arr.shape[:2]
+        luma = (
+            0.2126 * arr[:, :, 0]
+            + 0.7152 * arr[:, :, 1]
+            + 0.0722 * arr[:, :, 2]
+        )
+
+        # Corners are the strongest pure-background signal
+        cs = max(2, min(h, w) // 12)
+        corners = np.concatenate([
+            luma[:cs, :cs].ravel(),
+            luma[:cs, -cs:].ravel(),
+            luma[-cs:, :cs].ravel(),
+            luma[-cs:, -cs:].ravel(),
+        ])
+        corner_mean = float(np.mean(corners))
+
+        # Border strip median resists subject touching one edge
+        border = np.concatenate([
+            luma[0, :].ravel(),
+            luma[-1, :].ravel(),
+            luma[1:-1, 0].ravel() if h > 2 else np.array([], dtype=np.float32),
+            luma[1:-1, -1].ravel() if h > 2 else np.array([], dtype=np.float32),
+        ])
+        border_med = float(np.median(border)) if border.size else corner_mean
+
+        # Prefer corners; blend a bit of border for stability
+        return 0.75 * corner_mean + 0.25 * border_med
+
+
+def assign_white_black_plates_by_luma(path_a, path_b):
+    """Return (white_path, black_path, white_luma, black_luma) from background brightness.
+
+    The brighter-background image is treated as the white plate.
+    """
+    la = estimate_plate_background_luma(path_a)
+    lb = estimate_plate_background_luma(path_b)
+    if la >= lb:
+        return path_a, path_b, la, lb
+    return path_b, path_a, lb, la
 
 
 def recover_alpha_from_plates(white_img, black_img):
@@ -375,6 +488,8 @@ class JPGtoPNGEditor:
         self.preview_images = {}       # Keep PhotoImage refs alive (full preview window)
         self.mini_preview_photo = None  # PhotoImage ref for output-panel mini preview
         self._mini_preview_after_id = None
+        self._mini_preview_gen = 0     # Bumps to drop stale async preview results
+        self._checkerboard_cache = {}  # (w, h, cell) -> RGBA Image
 
         # Tkinter Variables
         self.mirror_var = tk.BooleanVar(value=False)
@@ -834,15 +949,22 @@ class JPGtoPNGEditor:
         alpha_btns = ttk.Frame(alpha_frame, style='Surface.TFrame')
         alpha_btns.pack(fill=tk.X, pady=(0, 4))
         ttk.Button(
-            alpha_btns, text="Auto-pair", command=self.auto_pair_alpha_plates,
+            alpha_btns, text="Autodetect BG", command=self.autodetect_alpha_plates,
             style='Ghost.TButton',
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(
-            alpha_btns, text="Clear", command=self.clear_alpha_plates,
+            alpha_btns, text="Auto-pair name", command=self.auto_pair_alpha_plates,
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        alpha_btns2 = ttk.Frame(alpha_frame, style='Surface.TFrame')
+        alpha_btns2.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(
+            alpha_btns2, text="Clear", command=self.clear_alpha_plates,
             style='Ghost.TButton',
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(
-            alpha_btns, text="Preview α", command=self.show_alpha_recovery_preview,
+            alpha_btns2, text="Preview α", command=self.show_alpha_recovery_preview,
             style='Ghost.TButton',
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
@@ -862,9 +984,11 @@ class JPGtoPNGEditor:
         ttk.Label(
             alpha_frame,
             text=(
-                "Plates must match size & alignment. Name pairs logo_white + logo_black "
-                "for Auto-pair. Geometry from the left column is applied after recovery; "
-                "color-key settings are ignored here."
+                "Plates must match size & alignment. "
+                "Autodetect BG compares border brightness (works with any filenames when "
+                "exactly two images are loaded, or two are selected). "
+                "Auto-pair name uses tags like logo_white + logo_black. "
+                "Geometry from the left column is applied after recovery."
             ),
             style='Hint.TLabel',
             wraplength=col_hint_wrap,
@@ -991,7 +1115,8 @@ class JPGtoPNGEditor:
 
     def _on_tolerance_change(self, val):
         self.tol_value_label.config(text=str(int(float(val))))
-        self._schedule_mini_preview()
+        # Debounce while dragging the slider; selection uses a much shorter delay.
+        self._schedule_mini_preview(delay_ms=150)
 
     def _wire_mini_preview_triggers(self):
         """Refresh the output-panel mini preview when settings or selection change."""
@@ -1002,16 +1127,17 @@ class JPGtoPNGEditor:
             self.resize_w_var,
             self.resize_h_var,
         ):
-            var.trace_add('write', self._schedule_mini_preview)
+            var.trace_add('write', lambda *_a: self._schedule_mini_preview(delay_ms=120))
 
-    def _schedule_mini_preview(self, *_args):
-        """Debounce mini preview rebuilds (esp. while dragging tolerance)."""
+    def _schedule_mini_preview(self, *_args, delay_ms=120):
+        """Schedule a mini-preview rebuild. Selection uses a short delay; sliders longer."""
         if self._mini_preview_after_id is not None:
             try:
                 self.root.after_cancel(self._mini_preview_after_id)
             except Exception:
                 pass
-        self._mini_preview_after_id = self.root.after(300, self._update_mini_preview)
+        delay_ms = max(int(delay_ms), 0)
+        self._mini_preview_after_id = self.root.after(delay_ms, self._update_mini_preview)
 
     def _preview_source_path(self):
         """Selected image, or first in the list."""
@@ -1024,29 +1150,38 @@ class JPGtoPNGEditor:
                 return self.image_paths[idx]
         return self.image_paths[0]
 
-    @staticmethod
-    def _make_checkerboard(size, cell=10, c1=(42, 43, 50), c2=(58, 59, 69)):
-        """RGBA checkerboard for visualizing transparency in previews."""
+    def _make_checkerboard(self, size, cell=10, c1=(42, 43, 50), c2=(58, 59, 69)):
+        """RGBA checkerboard for visualizing transparency in previews (cached by size)."""
         w, h = size
+        key = (w, h, cell, c1, c2)
+        cached = self._checkerboard_cache.get(key)
+        if cached is not None:
+            return cached
         yy, xx = np.indices((h, w))
         mask = ((xx // cell) + (yy // cell)) % 2 == 0
         arr = np.empty((h, w, 3), dtype=np.uint8)
         arr[mask] = c1
         arr[~mask] = c2
-        return Image.fromarray(arr, mode='RGB').convert('RGBA')
+        img = Image.fromarray(arr, mode='RGB').convert('RGBA')
+        # Bound cache growth (panel resizes are few unique sizes)
+        if len(self._checkerboard_cache) > 24:
+            self._checkerboard_cache.clear()
+        self._checkerboard_cache[key] = img
+        return img
 
-    def _fit_image(self, img, max_w, max_h):
+    def _fit_image(self, img, max_w, max_h, fast=False):
         w, h = img.size
         if w <= 0 or h <= 0:
             return img.copy()
         scale = min(max_w / w, max_h / h, 1.0)
         if scale < 1.0:
-            return img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+            filt = _preview_resize_filter() if fast else Image.LANCZOS
+            return img.resize((max(1, int(w * scale)), max(1, int(h * scale))), filt)
         return img.copy()
 
-    def _image_for_tk_display(self, img, max_w, max_h):
+    def _image_for_tk_display(self, img, max_w, max_h, fast=False):
         """Fit image and composite onto checkerboard so alpha is visible."""
-        fitted = self._fit_image(img.convert('RGBA'), max_w, max_h)
+        fitted = self._fit_image(img.convert('RGBA'), max_w, max_h, fast=fast)
         checker = self._make_checkerboard(fitted.size)
         composited = Image.alpha_composite(checker, fitted).convert('RGB')
         return composited
@@ -1080,25 +1215,69 @@ class JPGtoPNGEditor:
         self.mini_preview_caption.config(text="Load an image to see a live result preview")
 
     def _update_mini_preview(self):
-        """Render processed result into the output-panel mini preview."""
+        """Kick off a fast, downscaled, async preview for the selected image."""
         self._mini_preview_after_id = None
         path = self._preview_source_path()
         if not path:
             self._clear_mini_preview("No image loaded")
             return
 
+        # Canvas display size (processing is capped a bit above this for sharpness)
         try:
-            processed = self.process_image(path)
-            if processed is None:
-                self._clear_mini_preview("Could not process image")
-                return
-
-            # Use current canvas size when available
             self.mini_preview_canvas.update_idletasks()
-            max_w = max(self.mini_preview_canvas.winfo_width() - 8, 120)
-            max_h = max(self.mini_preview_canvas.winfo_height() - 8, 100)
+        except Exception:
+            pass
+        max_w = max(self.mini_preview_canvas.winfo_width() - 8, 120)
+        max_h = max(self.mini_preview_canvas.winfo_height() - 8, 100)
+        # ~2× panel size is enough for a crisp mini preview; keeps color-key cheap
+        work_edge = int(min(max(max(max_w, max_h) * 2.2, 320), 640))
 
-            display = self._image_for_tk_display(processed, max_w, max_h)
+        settings = self._snapshot_batch_settings()
+        self._mini_preview_gen += 1
+        gen = self._mini_preview_gen
+        caption_name = os.path.basename(path)
+
+        def worker():
+            try:
+                processed = process_image_core(
+                    path, settings, max_work_edge=work_edge,
+                )
+                # Hand PIL image back to UI thread (PhotoImage must be main-thread)
+                self.root.after(0, lambda: self._finish_mini_preview(
+                    gen, path, processed, max_w, max_h, None,
+                ))
+            except Exception as e:
+                err = str(e)
+                self.root.after(0, lambda: self._finish_mini_preview(
+                    gen, path, None, max_w, max_h, f"Preview error:\n{err}",
+                ))
+
+        threading.Thread(
+            target=worker,
+            daemon=True,
+            name="tuna-mini-preview",
+        ).start()
+
+    def _finish_mini_preview(self, gen, path, processed, max_w, max_h, error_message):
+        """Apply an async mini-preview result on the UI thread (ignore stale gens)."""
+        if gen != self._mini_preview_gen:
+            return  # newer selection/settings already in flight
+        # Selection may have changed while the worker ran
+        if path != self._preview_source_path():
+            return
+
+        if error_message:
+            self._clear_mini_preview(error_message)
+            return
+        if processed is None:
+            self._clear_mini_preview("Could not process image")
+            return
+
+        try:
+            # Re-read canvas size in case the panel was resized during processing
+            max_w = max(self.mini_preview_canvas.winfo_width() - 8, max_w)
+            max_h = max(self.mini_preview_canvas.winfo_height() - 8, max_h)
+            display = self._image_for_tk_display(processed, max_w, max_h, fast=True)
             photo = ImageTk.PhotoImage(display)
             self.mini_preview_photo = photo  # prevent GC
 
@@ -1110,10 +1289,10 @@ class JPGtoPNGEditor:
                 cw // 2, ch // 2, image=photo, anchor=tk.CENTER, tags='preview',
             )
 
-            w, h = processed.size
             name = os.path.basename(path)
             if len(name) > 28:
                 name = name[:25] + "…"
+            w, h = processed.size
             self.mini_preview_caption.config(text=f"{name}  ·  {w}×{h} px")
         except Exception as e:
             self._clear_mini_preview(f"Preview error:\n{e}")
@@ -1400,7 +1579,8 @@ class JPGtoPNGEditor:
             self._clear_mini_preview("No image loaded")
 
     def on_list_select(self, event=None):
-        self._schedule_mini_preview()
+        # Near-immediate: full-res work is skipped on the mini path, so no long debounce.
+        self._schedule_mini_preview(delay_ms=1)
 
     def get_target_size(self, orig_w, orig_h):
         """Calculate target size based on entries. Returns (w, h) or (orig_w, orig_h)"""
@@ -1729,6 +1909,87 @@ class JPGtoPNGEditor:
         self._refresh_alpha_plate_labels()
         self.status_var.set("Alpha recovery plates cleared.")
 
+    def _resolve_two_plate_candidates(self):
+        """Pick two image paths for content-based plate detection.
+
+        Prefer exactly two loaded images; otherwise use exactly two list selections.
+        Returns a list of two paths, or None after showing a message.
+        """
+        if not self.image_paths:
+            messagebox.showwarning("No Images", "Load images into the list first.")
+            return None
+
+        if len(self.image_paths) == 2:
+            return list(self.image_paths)
+
+        sel = self.listbox.curselection()
+        if len(sel) == 2:
+            return [self.image_paths[i] for i in sel if 0 <= i < len(self.image_paths)]
+
+        messagebox.showinfo(
+            "Need two images",
+            "Autodetect compares background brightness between two plate renders.\n\n"
+            "• Load exactly two images, or\n"
+            "• Select two images in the list (Ctrl+click), then try again.\n\n"
+            f"Currently loaded: {len(self.image_paths)}  ·  selected: {len(sel)}",
+        )
+        return None
+
+    def autodetect_alpha_plates(self):
+        """Assign white/black plates by sampling border brightness (any filenames).
+
+        Designed for the common case of two uploaded dual-plate renders with
+        arbitrary names. The brighter-background image becomes the white plate.
+        """
+        pair = self._resolve_two_plate_candidates()
+        if not pair or len(pair) != 2:
+            return
+
+        path_a, path_b = pair
+        try:
+            white_path, black_path, w_luma, b_luma = assign_white_black_plates_by_luma(
+                path_a, path_b,
+            )
+        except Exception as e:
+            messagebox.showerror(
+                "Autodetect failed",
+                f"Could not read one of the images:\n{e}",
+            )
+            return
+
+        delta = abs(w_luma - b_luma)
+        if delta < 8:
+            messagebox.showwarning(
+                "Unclear backgrounds",
+                "Both images have nearly the same border brightness "
+                f"({w_luma:.0f} vs {b_luma:.0f} on a 0–255 scale).\n\n"
+                "They may not be a white/black dual-plate pair. "
+                "Assign plates manually with Selected / Browse.",
+            )
+            return
+
+        if delta < 40:
+            # Weak separation — still assign, but warn
+            proceed = messagebox.askyesno(
+                "Weak background contrast",
+                "Background brightness difference is modest "
+                f"({w_luma:.0f} vs {b_luma:.0f}).\n\n"
+                f"Proposed white plate:\n  {os.path.basename(white_path)}\n"
+                f"Proposed black plate:\n  {os.path.basename(black_path)}\n\n"
+                "Use this assignment?",
+            )
+            if not proceed:
+                return
+
+        self.alpha_white_path = white_path
+        self.alpha_black_path = black_path
+        self._refresh_alpha_plate_labels()
+        self.status_var.set(
+            f"Autodetected plates — white: {os.path.basename(white_path)} "
+            f"(bg≈{w_luma:.0f})  ·  black: {os.path.basename(black_path)} "
+            f"(bg≈{b_luma:.0f})"
+        )
+
     def auto_pair_alpha_plates(self):
         """Match list images by filename tags (e.g. logo_white.png + logo_black.png).
 
@@ -1751,6 +2012,10 @@ class JPGtoPNGEditor:
 
         pairs = [(b, whites[b], blacks[b]) for b in whites if b in blacks]
         if not pairs:
+            # Fall back to content-based detection when exactly two images are loaded
+            if len(self.image_paths) == 2:
+                self.autodetect_alpha_plates()
+                return
             messagebox.showinfo(
                 "No pairs found",
                 "Could not match white/black plates by filename.\n\n"
@@ -1758,7 +2023,8 @@ class JPGtoPNGEditor:
                 "  logo_white.png + logo_black.png\n"
                 "  icon-on-white.jpg + icon-on-black.jpg\n"
                 "  art_wbg.png + art_bbg.png\n\n"
-                "Or assign plates manually with Selected / Browse.",
+                "Or use Autodetect BG when two images are loaded, "
+                "or assign plates manually with Selected / Browse.",
             )
             return
 

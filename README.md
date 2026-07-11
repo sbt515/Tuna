@@ -64,7 +64,10 @@ On first run it will check for Pillow and NumPy.
 If you can export (or photograph) the **same** graphic twice — once on pure white and once on pure black — Tuna can solve for the true alpha of every pixel, including soft anti-aliased edges. This is more accurate than color-keying when both plates exist.
 
 1. Load both images (or use Browse under **Alpha recovery**).
-2. Assign **White BG** and **Black BG** via **Selected** / **Browse**, or click **Auto-pair from list** when files are named like `logo_white.png` + `logo_black.png`.
+2. Assign **White BG** and **Black BG**:
+   - **Autodetect BG** — samples border/corner brightness (any filenames; works with exactly two loaded images, or two selected in the list)
+   - **Auto-pair name** — matches tags like `logo_white.png` + `logo_black.png`
+   - or **Selected** / **Browse** manually
 3. **Preview recovery** to inspect white | black | recovered α.
 4. **Recover alpha & save PNG** (one pair) or **Save all paired plates** (every matched pair in the list).
 
