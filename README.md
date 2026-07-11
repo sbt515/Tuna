@@ -7,6 +7,7 @@ A simple, self-contained desktop GUI tool for editing and batch converting image
 - Horizontal mirror / flip
 - Rotate in 90° increments
 - One-click background removal to transparent (color keying with adjustable tolerance) — works great on JPGs (converts them to PNG) and on existing PNGs too
+- **Alpha recovery (dual plate)**: recover true per-pixel transparency from a white-background and black-background version of the same graphic
 - Live side-by-side preview before saving
 
 All output is saved as high-quality PNG.
@@ -57,6 +58,19 @@ On first run it will check for Pillow and NumPy.
 - Use **Pick from image** to click the background on your selected photo and set the key color.
 - Start with Tolerance ~20-40 and increase until unwanted background disappears without eating into the subject.
 - Preview often — the preview uses the exact same pipeline as the final save.
+
+## Alpha Recovery (White + Black Plates)
+
+If you can export (or photograph) the **same** graphic twice — once on pure white and once on pure black — Tuna can solve for the true alpha of every pixel, including soft anti-aliased edges. This is more accurate than color-keying when both plates exist.
+
+1. Load both images (or use Browse under **Alpha recovery**).
+2. Assign **White BG** and **Black BG** via **Selected** / **Browse**, or click **Auto-pair from list** when files are named like `logo_white.png` + `logo_black.png`.
+3. **Preview recovery** to inspect white | black | recovered α.
+4. **Recover alpha & save PNG** (one pair) or **Save all paired plates** (every matched pair in the list).
+
+Supported name tags (case-insensitive): `_white` / `_black`, `-white` / `-black`, `_on_white` / `_on_black`, `_wbg` / `_bbg`, and similar variants.
+
+Plates should be the same size and pixel-aligned. Resize / mirror / rotate from the main settings are applied **after** recovery; color-key settings are ignored for this path.
 
 ## File Structure
 

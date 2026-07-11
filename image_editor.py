@@ -13,6 +13,7 @@ Features:
 - Pick key color from the selected image (eyedropper) or via system color dialog
 - Already-transparent PNGs keep their alpha (color key is not re-applied)
 - Outline-aware mode: only key color connected to the image outside becomes transparent; fills inside outlines stay solid
+- Alpha recovery (dual plate): white-BG + black-BG versions → true per-pixel transparency
 - Live preview of edits on selected/first image (side-by-side original vs edited)
 - Parallel batch convert (multi-core) with live progress
 - Faster PNG (default) or smaller optimized PNG toggle
@@ -185,6 +186,159 @@ def _batch_worker_count(job_count):
     cpus = os.cpu_count() or 2
     return max(1, min(cpus, job_count, _MAX_BATCH_WORKERS))
 
+
+# Filename tags used to auto-pair white/black dual-plate renders.
+# Longer tags first so "_on_white" wins over "_white".
+_ALPHA_WHITE_TAGS = (
+    '_on_white', '-on-white', '_onwhite', '-onwhite',
+    '_bg_white', '-bg-white', '_bgwhite', '-bgwhite',
+    '_white', '-white', '_wbg', '-wbg',
+)
+_ALPHA_BLACK_TAGS = (
+    '_on_black', '-on-black', '_onblack', '-onblack',
+    '_bg_black', '-bg-black', '_bgblack', '-bgblack',
+    '_black', '-black', '_bbg', '-bbg',
+)
+
+
+def _alpha_plate_base(stem):
+    """Strip white/black plate tags from a filename stem. Returns (base, plate) or None.
+
+    plate is 'white', 'black', or None if no tag matched.
+    """
+    lower = stem.lower()
+    for tag in _ALPHA_WHITE_TAGS:
+        if lower.endswith(tag):
+            return stem[: len(stem) - len(tag)], 'white'
+    for tag in _ALPHA_BLACK_TAGS:
+        if lower.endswith(tag):
+            return stem[: len(stem) - len(tag)], 'black'
+    return stem, None
+
+
+def recover_alpha_from_plates(white_img, black_img):
+    """Recover true RGBA from the same subject rendered on pure white and pure black.
+
+    Compositing model (per channel, 0..255):
+        C_white = α · F + (1 − α) · 255
+        C_black = α · F + (1 − α) · 0  = α · F   (premultiplied RGB)
+
+    Therefore:
+        α = 1 − (C_white − C_black) / 255
+        F = C_black / α   (when α > 0)
+
+    Channel alphas are averaged (noise-stable). Images must match in size; if not,
+    the black plate is resized to the white plate with LANCZOS.
+    """
+    white_rgb = white_img.convert('RGB')
+    black_rgb = black_img.convert('RGB')
+
+    if white_rgb.size != black_rgb.size:
+        black_rgb = black_rgb.resize(white_rgb.size, Image.LANCZOS)
+
+    w = np.asarray(white_rgb, dtype=np.float32)
+    b = np.asarray(black_rgb, dtype=np.float32)
+
+    # Ideal: C_w >= C_b. Noise can violate this — clamp the difference.
+    delta = np.clip(w - b, 0.0, 255.0)
+
+    # Per-channel alpha, then mean across RGB (more stable than max on noisy plates).
+    a_ch = 1.0 - (delta / 255.0)
+    alpha = np.clip(np.mean(a_ch, axis=2), 0.0, 1.0)
+
+    # Un-premultiply from the black plate (already α·F). Blend with white-plate
+    # estimate for mid-alphas to reduce plate noise.
+    a_safe = np.maximum(alpha, 1e-4)[:, :, np.newaxis]
+    fg_black = b / a_safe
+    fg_white = (w - (1.0 - a_safe) * 255.0) / a_safe
+    # Weight toward black plate near full opacity; average more in the fringe.
+    # mid weights: higher when alpha is mid-range
+    mid = (4.0 * alpha * (1.0 - alpha))[:, :, np.newaxis]  # 0 at ends, 1 at 0.5
+    fg = fg_black * (1.0 - 0.5 * mid) + fg_white * (0.5 * mid)
+    fg = np.clip(fg, 0.0, 255.0)
+
+    empty = alpha <= 1e-6
+    fg[empty] = 0.0
+
+    out = np.empty((alpha.shape[0], alpha.shape[1], 4), dtype=np.float32)
+    out[:, :, :3] = fg
+    out[:, :, 3] = alpha * 255.0
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode='RGBA')
+
+
+def _apply_geometry(im, mirror, rotation, resize_w, resize_h, keep_alpha=True):
+    """Mirror, rotate, and resize a PIL image (shared by color-key and dual-plate paths)."""
+    if mirror:
+        im = im.transpose(Image.FLIP_LEFT_RIGHT)
+
+    rot = int(rotation) % 360
+    if rot != 0:
+        fillcolor = (0, 0, 0, 0) if keep_alpha else (255, 255, 255, 255)
+        if im.mode != 'RGBA' and keep_alpha:
+            im = im.convert('RGBA')
+        im = im.rotate(-rot, expand=True, fillcolor=fillcolor)
+
+    orig_w, orig_h = im.size
+    new_w, new_h = _target_size(orig_w, orig_h, resize_w, resize_h)
+    if (new_w, new_h) != (orig_w, orig_h):
+        im = im.resize((new_w, new_h), Image.LANCZOS)
+    return im
+
+
+def process_alpha_recovery_pair(white_path, black_path, settings: BatchSettings):
+    """Load dual plates, recover alpha, optionally apply geometry. Returns PIL Image or None."""
+    try:
+        with Image.open(white_path) as w_im, Image.open(black_path) as b_im:
+            try:
+                w_im = ImageOps.exif_transpose(w_im)
+            except Exception:
+                pass
+            try:
+                b_im = ImageOps.exif_transpose(b_im)
+            except Exception:
+                pass
+            # Detach pixels before context exits
+            w_im = w_im.copy()
+            b_im = b_im.copy()
+
+        recovered = recover_alpha_from_plates(w_im, b_im)
+        recovered = _apply_geometry(
+            recovered,
+            settings.mirror,
+            settings.rotation,
+            settings.resize_w,
+            settings.resize_h,
+            keep_alpha=True,
+        )
+        return recovered
+    except Exception as e:
+        print(f"Error recovering alpha from plates: {e}", file=sys.stderr)
+        return None
+
+
+def _batch_alpha_worker(payload):
+    """Process one dual-plate pair and write PNG. Top-level for ProcessPoolExecutor.
+
+    payload: (white_path, black_path, out_path, settings_dict)
+    """
+    white_path, black_path, out_path, settings_dict = payload
+    name = os.path.basename(out_path)
+    try:
+        settings = BatchSettings(**settings_dict)
+        processed = process_alpha_recovery_pair(white_path, black_path, settings)
+        if processed is None:
+            return {'ok': False, 'name': name, 'error': 'alpha recovery failed'}
+
+        if settings.fast_png:
+            processed.save(out_path, format='PNG', optimize=False, compress_level=1)
+        else:
+            processed.save(out_path, format='PNG', optimize=True)
+
+        return {'ok': True, 'name': name, 'error': None}
+    except Exception as e:
+        return {'ok': False, 'name': name, 'error': str(e)}
+
+
 class JPGtoPNGEditor:
     # Subtle dark palette
     COLORS = {
@@ -234,6 +388,10 @@ class JPGtoPNGEditor:
         self.output_dir_var = tk.StringVar(value="")
         # Default on: faster batch writes (slightly larger PNGs). Off = optimize=True.
         self.fast_png_var = tk.BooleanVar(value=True)
+
+        # Dual-plate alpha recovery (white-BG + black-BG versions of the same graphic)
+        self.alpha_white_path = None
+        self.alpha_black_path = None
 
         # Batch convert state (background thread + process pool)
         self._batch_queue = Queue()
@@ -556,6 +714,103 @@ class JPGtoPNGEditor:
             justify=tk.LEFT,
         ).pack(anchor=tk.W)
 
+        # Dual-plate alpha recovery
+        alpha_frame = ttk.LabelFrame(
+            settings_scroll_host,
+            text="  Alpha recovery (white + black plates)  ",
+            padding=(12, 10),
+        )
+        alpha_frame.pack(fill=tk.X, pady=(0, 10))
+
+        ttk.Label(
+            alpha_frame,
+            text=(
+                "When you have the same graphic composited on pure white and pure black, "
+                "Tuna can solve for true per-pixel alpha (including soft anti-aliased edges). "
+                "More accurate than color key when both plates exist."
+            ),
+            style='Hint.TLabel',
+            wraplength=420,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 10))
+
+        # White plate row
+        white_row = ttk.Frame(alpha_frame, style='Surface.TFrame')
+        white_row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(white_row, text="White BG", style='Surface.TLabel', width=10).pack(side=tk.LEFT)
+        self.alpha_white_label = ttk.Label(
+            white_row, text="(not set)", style='Muted.TLabel', width=22,
+        )
+        self.alpha_white_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ttk.Button(
+            white_row, text="Selected", command=lambda: self._set_alpha_plate_from_selection('white'),
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            white_row, text="Browse…", command=lambda: self._browse_alpha_plate('white'),
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT)
+
+        # Black plate row
+        black_row = ttk.Frame(alpha_frame, style='Surface.TFrame')
+        black_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(black_row, text="Black BG", style='Surface.TLabel', width=10).pack(side=tk.LEFT)
+        self.alpha_black_label = ttk.Label(
+            black_row, text="(not set)", style='Muted.TLabel', width=22,
+        )
+        self.alpha_black_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ttk.Button(
+            black_row, text="Selected", command=lambda: self._set_alpha_plate_from_selection('black'),
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            black_row, text="Browse…", command=lambda: self._browse_alpha_plate('black'),
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT)
+
+        alpha_btns = ttk.Frame(alpha_frame, style='Surface.TFrame')
+        alpha_btns.pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(
+            alpha_btns, text="Auto-pair from list", command=self.auto_pair_alpha_plates,
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            alpha_btns, text="Clear plates", command=self.clear_alpha_plates,
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            alpha_btns, text="Preview recovery", command=self.show_alpha_recovery_preview,
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT)
+
+        alpha_save_row = ttk.Frame(alpha_frame, style='Surface.TFrame')
+        alpha_save_row.pack(fill=tk.X, pady=(4, 6))
+        ttk.Button(
+            alpha_save_row,
+            text="Recover alpha & save PNG",
+            command=self.save_alpha_recovery,
+            style='Accent.TButton',
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=1)
+        ttk.Button(
+            alpha_save_row,
+            text="Save all paired plates",
+            command=self.save_all_alpha_pairs,
+            style='Ghost.TButton',
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=1)
+
+        ttk.Label(
+            alpha_frame,
+            text=(
+                "Tips: plates should be the same size and perfectly aligned. "
+                "Name pairs like logo_white.png + logo_black.png for Auto-pair. "
+                "Resize / mirror / rotate from above are applied after recovery. "
+                "Color-key settings are ignored for this path."
+            ),
+            style='Hint.TLabel',
+            wraplength=420,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+
         # Preview
         ttk.Button(
             settings_scroll_host,
@@ -615,6 +870,7 @@ class JPGtoPNGEditor:
                 "• JPG → PNG  (PNG stays PNG)\n"
                 "• Applies resize, mirror, rotate\n"
                 "• Optional transparent background\n"
+                "• Dual-plate alpha recovery\n"
                 "• Parallel multi-core convert\n"
                 "• Saves as name.png  (or name_1.png)"
             ),
@@ -1357,6 +1613,451 @@ class JPGtoPNGEditor:
     def process_image(self, img_path):
         """Core processing pipeline using current UI settings. Returns PIL Image or None."""
         return process_image_core(img_path, self._snapshot_batch_settings())
+
+    # ------------------------------------------------------------------
+    # Dual-plate alpha recovery (white BG + black BG → true transparency)
+    # ------------------------------------------------------------------
+
+    def _alpha_plate_display_name(self, path):
+        if not path:
+            return "(not set)"
+        name = os.path.basename(path)
+        if len(name) > 28:
+            name = name[:25] + "…"
+        return name
+
+    def _refresh_alpha_plate_labels(self):
+        self.alpha_white_label.config(text=self._alpha_plate_display_name(self.alpha_white_path))
+        self.alpha_black_label.config(text=self._alpha_plate_display_name(self.alpha_black_path))
+        if self.alpha_white_path and self.alpha_black_path:
+            style = 'Success.TLabel'
+        else:
+            style = 'Muted.TLabel'
+        self.alpha_white_label.config(
+            style=style if self.alpha_white_path else 'Muted.TLabel',
+        )
+        self.alpha_black_label.config(
+            style=style if self.alpha_black_path else 'Muted.TLabel',
+        )
+
+    def _set_alpha_plate_path(self, which, path):
+        if which == 'white':
+            self.alpha_white_path = path
+        else:
+            self.alpha_black_path = path
+        self._refresh_alpha_plate_labels()
+        if path:
+            self.status_var.set(f"Alpha recovery: {which} plate → {os.path.basename(path)}")
+
+    def _set_alpha_plate_from_selection(self, which):
+        """Use the currently selected list image as a dual-plate source."""
+        path = self._preview_source_path()
+        if not path:
+            messagebox.showwarning(
+                "No Image",
+                "Load and select an image first, then assign it as a plate.",
+            )
+            return
+        self._set_alpha_plate_path(which, path)
+
+    def _browse_alpha_plate(self, which):
+        title = (
+            "Choose white-background plate"
+            if which == 'white'
+            else "Choose black-background plate"
+        )
+        paths = filedialog.askopenfilename(
+            title=title,
+            filetypes=[
+                ("Image files", "*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG"),
+                ("All files", "*.*"),
+            ],
+        )
+        if paths:
+            self._set_alpha_plate_path(which, paths)
+
+    def clear_alpha_plates(self):
+        self.alpha_white_path = None
+        self.alpha_black_path = None
+        self._refresh_alpha_plate_labels()
+        self.status_var.set("Alpha recovery plates cleared.")
+
+    def auto_pair_alpha_plates(self):
+        """Match list images by filename tags (e.g. logo_white.png + logo_black.png).
+
+        Uses the first complete pair found. If a single base has multiple matches,
+        the first white/black hit for that base wins.
+        """
+        if not self.image_paths:
+            messagebox.showwarning("No Images", "Load images into the list first.")
+            return
+
+        whites = {}
+        blacks = {}
+        for path in self.image_paths:
+            stem = Path(path).stem
+            base, plate = _alpha_plate_base(stem)
+            if plate == 'white' and base not in whites:
+                whites[base] = path
+            elif plate == 'black' and base not in blacks:
+                blacks[base] = path
+
+        pairs = [(b, whites[b], blacks[b]) for b in whites if b in blacks]
+        if not pairs:
+            messagebox.showinfo(
+                "No pairs found",
+                "Could not match white/black plates by filename.\n\n"
+                "Name pairs like:\n"
+                "  logo_white.png + logo_black.png\n"
+                "  icon-on-white.jpg + icon-on-black.jpg\n"
+                "  art_wbg.png + art_bbg.png\n\n"
+                "Or assign plates manually with Selected / Browse.",
+            )
+            return
+
+        # Prefer a pair whose base matches the current selection, else first pair
+        preferred = None
+        sel_path = self._preview_source_path()
+        if sel_path:
+            sel_base, _ = _alpha_plate_base(Path(sel_path).stem)
+            for base, w_path, b_path in pairs:
+                if base == sel_base:
+                    preferred = (base, w_path, b_path)
+                    break
+        if preferred is None:
+            preferred = pairs[0]
+
+        base, w_path, b_path = preferred
+        self.alpha_white_path = w_path
+        self.alpha_black_path = b_path
+        self._refresh_alpha_plate_labels()
+
+        extra = f" ({len(pairs)} pairs in list)" if len(pairs) > 1 else ""
+        self.status_var.set(
+            f"Paired “{base}” white + black plates{extra}. "
+            "Use Preview recovery or Recover alpha & save PNG."
+        )
+        if len(pairs) > 1:
+            messagebox.showinfo(
+                "Multiple pairs",
+                f"Found {len(pairs)} white/black pairs in the list.\n"
+                f"Loaded “{base}” for single recovery / preview.\n\n"
+                "Use “Recover alpha & save PNG” for this pair, or "
+                "“Save all paired plates” to batch-convert every pair.",
+            )
+
+    def _require_alpha_plates(self):
+        """Validate plate paths; return (white_path, black_path) or None after warning."""
+        if not self.alpha_white_path or not self.alpha_black_path:
+            messagebox.showwarning(
+                "Plates required",
+                "Set both a white-background and a black-background image first.\n\n"
+                "Use Selected (from the list), Browse, or Auto-pair from list.",
+            )
+            return None
+        if not os.path.isfile(self.alpha_white_path):
+            messagebox.showerror(
+                "Missing file",
+                f"White plate not found:\n{self.alpha_white_path}",
+            )
+            return None
+        if not os.path.isfile(self.alpha_black_path):
+            messagebox.showerror(
+                "Missing file",
+                f"Black plate not found:\n{self.alpha_black_path}",
+            )
+            return None
+        return self.alpha_white_path, self.alpha_black_path
+
+    def _run_alpha_recovery(self):
+        """Run dual-plate recovery with current geometry settings. Returns PIL Image or None."""
+        plates = self._require_alpha_plates()
+        if not plates:
+            return None
+        white_path, black_path = plates
+        settings = self._snapshot_batch_settings()
+        return process_alpha_recovery_pair(white_path, black_path, settings)
+
+    def show_alpha_recovery_preview(self):
+        """Side-by-side: white plate | black plate | recovered RGBA on checkerboard."""
+        plates = self._require_alpha_plates()
+        if not plates:
+            return
+        white_path, black_path = plates
+
+        recovered = self._run_alpha_recovery()
+        if recovered is None:
+            messagebox.showerror(
+                "Recovery failed",
+                "Could not recover alpha from the selected plates.\n"
+                "Check that both images open correctly and are the same composition.",
+            )
+            return
+
+        c = self.COLORS
+        win = tk.Toplevel(self.root)
+        win.title(
+            f"Alpha recovery — {os.path.basename(white_path)} + "
+            f"{os.path.basename(black_path)}"
+        )
+        win.geometry("1100x580")
+        win.minsize(800, 420)
+        win.configure(bg=c['bg'])
+        win.transient(self.root)
+
+        try:
+            with Image.open(white_path) as w_im:
+                try:
+                    w_im = ImageOps.exif_transpose(w_im)
+                except Exception:
+                    pass
+                white_disp = w_im.convert('RGBA').copy()
+            with Image.open(black_path) as b_im:
+                try:
+                    b_im = ImageOps.exif_transpose(b_im)
+                except Exception:
+                    pass
+                black_disp = b_im.convert('RGBA').copy()
+
+            MAX = 300
+            w_fit = self._image_for_tk_display(white_disp, MAX, MAX)
+            b_fit = self._image_for_tk_display(black_disp, MAX, MAX)
+            r_fit = self._image_for_tk_display(recovered, MAX, MAX)
+
+            self.preview_images['alpha_w'] = ImageTk.PhotoImage(w_fit)
+            self.preview_images['alpha_b'] = ImageTk.PhotoImage(b_fit)
+            self.preview_images['alpha_r'] = ImageTk.PhotoImage(r_fit)
+
+            container = ttk.Frame(win, padding=16)
+            container.pack(fill=tk.BOTH, expand=True)
+
+            panels = ttk.Frame(container)
+            panels.pack(fill=tk.BOTH, expand=True)
+
+            left = ttk.LabelFrame(
+                panels,
+                text=f"  White BG  ·  {white_disp.size[0]}×{white_disp.size[1]}  ",
+                padding=8,
+            )
+            left.pack(side=tk.LEFT, padx=(0, 8), fill=tk.BOTH, expand=True)
+            ttk.Label(left, image=self.preview_images['alpha_w'], style='Surface.TLabel').pack()
+
+            mid = ttk.LabelFrame(
+                panels,
+                text=f"  Black BG  ·  {black_disp.size[0]}×{black_disp.size[1]}  ",
+                padding=8,
+            )
+            mid.pack(side=tk.LEFT, padx=(0, 8), fill=tk.BOTH, expand=True)
+            ttk.Label(mid, image=self.preview_images['alpha_b'], style='Surface.TLabel').pack()
+
+            right = ttk.LabelFrame(
+                panels,
+                text=f"  Recovered α  ·  {recovered.size[0]}×{recovered.size[1]}  ",
+                padding=8,
+            )
+            right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            ttk.Label(right, image=self.preview_images['alpha_r'], style='Surface.TLabel').pack()
+
+            # Quick alpha stats
+            alpha_arr = np.asarray(recovered.split()[-1], dtype=np.float32)
+            mean_a = float(np.mean(alpha_arr) / 255.0)
+            pct_clear = float(np.mean(alpha_arr < 2) * 100.0)
+            pct_solid = float(np.mean(alpha_arr > 253) * 100.0)
+
+            footer = ttk.Frame(container)
+            footer.pack(fill=tk.X, pady=(14, 0))
+            ttk.Label(
+                footer,
+                text=(
+                    f"Mean α {mean_a:.2f}  ·  "
+                    f"{pct_clear:.0f}% fully clear  ·  "
+                    f"{pct_solid:.0f}% fully solid  ·  "
+                    f"geometry: mirror "
+                    f"{'on' if self.mirror_var.get() else 'off'}, "
+                    f"rot {self.rotation}°"
+                ),
+                style='Muted.TLabel',
+            ).pack(side=tk.LEFT)
+            ttk.Button(
+                footer, text="Save PNG…", command=lambda: (win.destroy(), self.save_alpha_recovery()),
+                style='Accent.TButton',
+            ).pack(side=tk.RIGHT, padx=(8, 0))
+            ttk.Button(footer, text="Close", command=win.destroy,
+                       style='Ghost.TButton').pack(side=tk.RIGHT)
+        except Exception as e:
+            win.destroy()
+            messagebox.showerror("Preview Failed", str(e))
+
+    def save_alpha_recovery(self):
+        """Recover alpha from current plates and write one PNG to the output folder."""
+        plates = self._require_alpha_plates()
+        if not plates:
+            return
+        white_path, black_path = plates
+
+        out_dir = self.output_dir_var.get().strip()
+        if not out_dir:
+            messagebox.showwarning(
+                "Output Folder Required",
+                "Please choose an output folder before saving.",
+            )
+            return
+        if not os.path.isdir(out_dir):
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+            except Exception as e:
+                messagebox.showerror("Folder Error", f"Could not create output folder:\n{e}")
+                return
+
+        recovered = self._run_alpha_recovery()
+        if recovered is None:
+            messagebox.showerror(
+                "Recovery failed",
+                "Could not recover alpha from the selected plates.",
+            )
+            return
+
+        # Output name from shared base if tags match, else white stem + _alpha
+        w_stem = Path(white_path).stem
+        b_stem = Path(black_path).stem
+        w_base, w_plate = _alpha_plate_base(w_stem)
+        b_base, b_plate = _alpha_plate_base(b_stem)
+        if w_plate == 'white' and b_plate == 'black' and w_base == b_base and w_base:
+            base_name = w_base
+        else:
+            base_name = f"{w_stem}_alpha"
+
+        self._save_settings()
+        reserved = set()
+        out_path = _unique_out_path(out_dir, base_name, reserved)
+
+        settings = self._snapshot_batch_settings()
+        try:
+            if settings.fast_png:
+                recovered.save(out_path, format='PNG', optimize=False, compress_level=1)
+            else:
+                recovered.save(out_path, format='PNG', optimize=True)
+        except Exception as e:
+            messagebox.showerror("Save failed", str(e))
+            return
+
+        self.status_var.set(f"Alpha recovered → {os.path.basename(out_path)}")
+        messagebox.showinfo(
+            "Alpha recovery saved",
+            f"True transparency recovered and saved:\n{out_path}",
+        )
+
+    def save_all_alpha_pairs(self):
+        """Batch-recover every auto-detected white/black pair in the image list."""
+        if self._batch_running:
+            return
+
+        if not self.image_paths:
+            messagebox.showwarning("No Images", "Load images into the list first.")
+            return
+
+        whites = {}
+        blacks = {}
+        for path in self.image_paths:
+            stem = Path(path).stem
+            base, plate = _alpha_plate_base(stem)
+            if plate == 'white' and base not in whites:
+                whites[base] = path
+            elif plate == 'black' and base not in blacks:
+                blacks[base] = path
+
+        pairs = [(b, whites[b], blacks[b]) for b in sorted(whites) if b in blacks]
+        if not pairs:
+            messagebox.showinfo(
+                "No pairs found",
+                "No white/black filename pairs detected in the list.\n\n"
+                "Use names like logo_white.png + logo_black.png.",
+            )
+            return
+
+        out_dir = self.output_dir_var.get().strip()
+        if not out_dir:
+            messagebox.showwarning(
+                "Output Folder Required",
+                "Please choose an output folder before converting.",
+            )
+            return
+        if not os.path.isdir(out_dir):
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+            except Exception as e:
+                messagebox.showerror("Folder Error", f"Could not create output folder:\n{e}")
+                return
+
+        self._save_settings()
+        settings = self._snapshot_batch_settings()
+        settings_dict = asdict(settings)
+        settings_dict['bg_color'] = tuple(settings.bg_color)
+
+        reserved = set()
+        jobs = []
+        for base, w_path, b_path in pairs:
+            out_name = base if base else Path(w_path).stem + "_alpha"
+            out_path = _unique_out_path(out_dir, out_name, reserved)
+            jobs.append((w_path, b_path, out_path, settings_dict))
+
+        total = len(jobs)
+        workers = _batch_worker_count(total)
+        mode = "fast PNG" if settings.fast_png else "optimized PNG"
+
+        self._batch_running = True
+        self._batch_ctx = {
+            'total': total,
+            'done': 0,
+            'success': 0,
+            'failed': [],
+            'out_dir': out_dir,
+            'workers': workers,
+        }
+
+        while True:
+            try:
+                self._batch_queue.get_nowait()
+            except Empty:
+                break
+
+        self.progress['maximum'] = total
+        self.progress['value'] = 0
+        self.convert_btn.config(state=tk.DISABLED)
+        self.status_var.set(
+            f"Alpha recovery batch — {total} pair(s), {workers} worker(s), {mode}…"
+        )
+        self.root.update_idletasks()
+
+        thread = threading.Thread(
+            target=self._batch_alpha_thread_main,
+            args=(jobs, workers),
+            daemon=True,
+            name="tuna-alpha-batch",
+        )
+        thread.start()
+        self._poll_batch_queue()
+
+    def _batch_alpha_thread_main(self, jobs, workers):
+        """Run dual-plate process pool off the UI thread."""
+        try:
+            if len(jobs) == 1:
+                result = _batch_alpha_worker(jobs[0])
+                self._batch_queue.put(('progress', result))
+                self._batch_queue.put(('done', None))
+                return
+
+            with ProcessPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(_batch_alpha_worker, job) for job in jobs]
+                for fut in as_completed(futures):
+                    try:
+                        result = fut.result()
+                    except Exception as e:
+                        result = {'ok': False, 'name': '?', 'error': str(e)}
+                    self._batch_queue.put(('progress', result))
+            self._batch_queue.put(('done', None))
+        except Exception as e:
+            self._batch_queue.put(('error', str(e)))
 
     def show_preview(self):
         if not self.image_paths:
