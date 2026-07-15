@@ -398,8 +398,12 @@ def _apply_geometry(im, mirror, rotation, resize_w, resize_h, keep_alpha=True):
     return im
 
 
-def process_alpha_recovery_pair(white_path, black_path, settings: BatchSettings):
-    """Load dual plates, recover alpha, optionally apply geometry. Returns PIL Image or None."""
+def process_alpha_recovery_pair(white_path, black_path, settings: BatchSettings,
+                                max_work_edge=None):
+    """Load dual plates, recover alpha, optionally apply geometry. Returns PIL Image or None.
+
+    max_work_edge: if set, downscale plates before recovery (live mini-preview path).
+    """
     try:
         with Image.open(white_path) as w_im, Image.open(black_path) as b_im:
             try:
@@ -414,13 +418,44 @@ def process_alpha_recovery_pair(white_path, black_path, settings: BatchSettings)
             w_im = w_im.copy()
             b_im = b_im.copy()
 
+        work_settings = settings
+        if max_work_edge is not None:
+            max_work_edge = max(int(max_work_edge), 64)
+            full_w, full_h = w_im.size
+            long_edge = max(full_w, full_h)
+            if long_edge > max_work_edge:
+                scale = max_work_edge / float(long_edge)
+                filt = _preview_resize_filter()
+                w_im = w_im.resize(
+                    (max(1, int(full_w * scale)), max(1, int(full_h * scale))), filt,
+                )
+                bw, bh = b_im.size
+                b_im = b_im.resize(
+                    (max(1, int(bw * scale)), max(1, int(bh * scale))), filt,
+                )
+
+                def _scale_dim(s):
+                    s = str(s or "").strip()
+                    if not s:
+                        return ""
+                    try:
+                        return str(max(1, int(round(int(s) * scale))))
+                    except ValueError:
+                        return s
+
+                work_settings = replace(
+                    settings,
+                    resize_w=_scale_dim(settings.resize_w),
+                    resize_h=_scale_dim(settings.resize_h),
+                )
+
         recovered = recover_alpha_from_plates(w_im, b_im)
         recovered = _apply_geometry(
             recovered,
-            settings.mirror,
-            settings.rotation,
-            settings.resize_w,
-            settings.resize_h,
+            work_settings.mirror,
+            work_settings.rotation,
+            work_settings.resize_w,
+            work_settings.resize_h,
             keep_alpha=True,
         )
         return recovered
@@ -1150,6 +1185,18 @@ class JPGtoPNGEditor:
                 return self.image_paths[idx]
         return self.image_paths[0]
 
+    def _current_mini_preview_token(self):
+        """Identity of what the mini preview should show (for dropping stale results).
+
+        Prefer dual-plate alpha recovery when both plates are assigned.
+        """
+        if self.alpha_white_path and self.alpha_black_path:
+            return ('alpha', self.alpha_white_path, self.alpha_black_path)
+        path = self._preview_source_path()
+        if path:
+            return ('list', path)
+        return None
+
     def _make_checkerboard(self, size, cell=10, c1=(42, 43, 50), c2=(58, 59, 69)):
         """RGBA checkerboard for visualizing transparency in previews (cached by size)."""
         w, h = size
@@ -1215,10 +1262,10 @@ class JPGtoPNGEditor:
         self.mini_preview_caption.config(text="Load an image to see a live result preview")
 
     def _update_mini_preview(self):
-        """Kick off a fast, downscaled, async preview for the selected image."""
+        """Kick off a fast, downscaled, async preview (list image or alpha recovery)."""
         self._mini_preview_after_id = None
-        path = self._preview_source_path()
-        if not path:
+        token = self._current_mini_preview_token()
+        if not token:
             self._clear_mini_preview("No image loaded")
             return
 
@@ -1235,21 +1282,26 @@ class JPGtoPNGEditor:
         settings = self._snapshot_batch_settings()
         self._mini_preview_gen += 1
         gen = self._mini_preview_gen
-        caption_name = os.path.basename(path)
 
         def worker():
             try:
-                processed = process_image_core(
-                    path, settings, max_work_edge=work_edge,
-                )
+                if token[0] == 'alpha':
+                    _, white_path, black_path = token
+                    processed = process_alpha_recovery_pair(
+                        white_path, black_path, settings, max_work_edge=work_edge,
+                    )
+                else:
+                    processed = process_image_core(
+                        token[1], settings, max_work_edge=work_edge,
+                    )
                 # Hand PIL image back to UI thread (PhotoImage must be main-thread)
                 self.root.after(0, lambda: self._finish_mini_preview(
-                    gen, path, processed, max_w, max_h, None,
+                    gen, token, processed, max_w, max_h, None,
                 ))
             except Exception as e:
                 err = str(e)
                 self.root.after(0, lambda: self._finish_mini_preview(
-                    gen, path, None, max_w, max_h, f"Preview error:\n{err}",
+                    gen, token, None, max_w, max_h, f"Preview error:\n{err}",
                 ))
 
         threading.Thread(
@@ -1258,12 +1310,12 @@ class JPGtoPNGEditor:
             name="tuna-mini-preview",
         ).start()
 
-    def _finish_mini_preview(self, gen, path, processed, max_w, max_h, error_message):
+    def _finish_mini_preview(self, gen, token, processed, max_w, max_h, error_message):
         """Apply an async mini-preview result on the UI thread (ignore stale gens)."""
         if gen != self._mini_preview_gen:
             return  # newer selection/settings already in flight
-        # Selection may have changed while the worker ran
-        if path != self._preview_source_path():
+        # Selection / plates may have changed while the worker ran
+        if token != self._current_mini_preview_token():
             return
 
         if error_message:
@@ -1289,11 +1341,16 @@ class JPGtoPNGEditor:
                 cw // 2, ch // 2, image=photo, anchor=tk.CENTER, tags='preview',
             )
 
-            name = os.path.basename(path)
-            if len(name) > 28:
-                name = name[:25] + "…"
             w, h = processed.size
-            self.mini_preview_caption.config(text=f"{name}  ·  {w}×{h} px")
+            if token[0] == 'alpha':
+                self.mini_preview_caption.config(
+                    text=f"α recovery  ·  {w}×{h} px",
+                )
+            else:
+                name = os.path.basename(token[1])
+                if len(name) > 28:
+                    name = name[:25] + "…"
+                self.mini_preview_caption.config(text=f"{name}  ·  {w}×{h} px")
         except Exception as e:
             self._clear_mini_preview(f"Preview error:\n{e}")
 
@@ -1572,11 +1629,14 @@ class JPGtoPNGEditor:
     def clear_images(self):
         if not self.image_paths:
             return
-        if messagebox.askyesno("Clear List", "Remove all images from the list?"):
-            self.listbox.delete(0, tk.END)
-            self.image_paths.clear()
-            self.status_var.set("Ready — load JPG or PNG images to begin.")
-            self._clear_mini_preview("No image loaded")
+        self.listbox.delete(0, tk.END)
+        self.image_paths.clear()
+        # Plates often point at list images that no longer exist
+        self.alpha_white_path = None
+        self.alpha_black_path = None
+        self._refresh_alpha_plate_labels()
+        self.status_var.set("Ready — load JPG or PNG images to begin.")
+        self._clear_mini_preview("No image loaded")
 
     def on_list_select(self, event=None):
         # Near-immediate: full-res work is skipped on the mini path, so no long debounce.
@@ -1866,6 +1926,8 @@ class JPGtoPNGEditor:
         self.alpha_black_label.config(
             style=style if self.alpha_black_path else 'Muted.TLabel',
         )
+        # Live mini preview switches to α recovery once both plates are set
+        self._schedule_mini_preview(delay_ms=50)
 
     def _set_alpha_plate_path(self, which, path):
         if which == 'white':
