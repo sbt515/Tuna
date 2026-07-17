@@ -14,6 +14,7 @@ Features:
 - Already-transparent PNGs keep their alpha (color key is not re-applied)
 - Outline-aware mode: only key color connected to the image outside becomes transparent; fills inside outlines stay solid
 - Alpha recovery (dual plate): white-BG + black-BG versions → true per-pixel transparency
+  (uses measured plate background colors, not assumed pure 255/0)
 - Live preview of edits on selected/first image (side-by-side original vs edited)
 - Parallel batch convert (multi-core) with live progress
 - Faster PNG (default) or smaller optimized PNG toggle
@@ -259,12 +260,69 @@ def _alpha_plate_base(stem):
     return stem, None
 
 
+def _rgb_luma(rgb):
+    """Luma (0–255) from an RGB triple or last-axis-3 array."""
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def estimate_background_rgb_from_array(arr, max_corner=48):
+    """Estimate plate background RGB from corners + outer border.
+
+    Dual-plate renders almost always leave pure (or near-pure) background at the
+    corners and frame. Median is used so a subject touching one edge does not
+    dominate. Returns float32 shape (3,) in 0–255.
+    """
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError("expected HxWx3 RGB array")
+
+    h, w = arr.shape[:2]
+    if h < 2 or w < 2:
+        return np.mean(arr.reshape(-1, arr.shape[2])[:, :3], axis=0).astype(np.float32)
+
+    # Cap corner size so full-res plates stay cheap to sample
+    cs = max(2, min(min(h, w) // 12, int(max_corner)))
+    corners = np.concatenate([
+        arr[:cs, :cs, :3].reshape(-1, 3),
+        arr[:cs, -cs:, :3].reshape(-1, 3),
+        arr[-cs:, :cs, :3].reshape(-1, 3),
+        arr[-cs:, -cs:, :3].reshape(-1, 3),
+    ], axis=0)
+    corner_med = np.median(corners, axis=0)
+
+    # Subsample long borders for speed / stability
+    def _row_sample(row):
+        n = row.shape[0]
+        if n <= 256:
+            return row[:, :3]
+        idx = np.linspace(0, n - 1, 256, dtype=np.int32)
+        return row[idx, :3]
+
+    border_parts = [
+        _row_sample(arr[0]),
+        _row_sample(arr[-1]),
+    ]
+    if h > 2:
+        left = arr[1:-1, 0, :3]
+        right = arr[1:-1, -1, :3]
+        if left.shape[0] > 256:
+            idx = np.linspace(0, left.shape[0] - 1, 256, dtype=np.int32)
+            left, right = left[idx], right[idx]
+        border_parts.extend([left, right])
+
+    border = np.concatenate(border_parts, axis=0)
+    border_med = np.median(border, axis=0) if border.size else corner_med
+
+    # Prefer corners; blend a bit of border for stability
+    bg = 0.75 * corner_med + 0.25 * border_med
+    return np.clip(bg, 0.0, 255.0).astype(np.float32)
+
+
 def estimate_plate_background_luma(img_path, sample_max=256):
     """Estimate background brightness (0–255) from corners + border pixels.
 
-    Dual-plate renders almost always leave pure white or pure black at the
-    corners and outer frame, so this is a reliable way to assign plates when
-    filenames are arbitrary.
+    Used to assign white vs black plates when filenames are arbitrary.
     """
     with Image.open(img_path) as im:
         try:
@@ -275,7 +333,7 @@ def estimate_plate_background_luma(img_path, sample_max=256):
         w, h = im.size
         if w < 2 or h < 2:
             arr = np.asarray(im, dtype=np.float32)
-            return float(np.mean(0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]))
+            return float(np.mean(_rgb_luma(arr)))
 
         # Downscale for speed — only structure of the border matters
         long_edge = max(w, h)
@@ -287,34 +345,8 @@ def estimate_plate_background_luma(img_path, sample_max=256):
             )
 
         arr = np.asarray(im, dtype=np.float32)
-        h, w = arr.shape[:2]
-        luma = (
-            0.2126 * arr[:, :, 0]
-            + 0.7152 * arr[:, :, 1]
-            + 0.0722 * arr[:, :, 2]
-        )
-
-        # Corners are the strongest pure-background signal
-        cs = max(2, min(h, w) // 12)
-        corners = np.concatenate([
-            luma[:cs, :cs].ravel(),
-            luma[:cs, -cs:].ravel(),
-            luma[-cs:, :cs].ravel(),
-            luma[-cs:, -cs:].ravel(),
-        ])
-        corner_mean = float(np.mean(corners))
-
-        # Border strip median resists subject touching one edge
-        border = np.concatenate([
-            luma[0, :].ravel(),
-            luma[-1, :].ravel(),
-            luma[1:-1, 0].ravel() if h > 2 else np.array([], dtype=np.float32),
-            luma[1:-1, -1].ravel() if h > 2 else np.array([], dtype=np.float32),
-        ])
-        border_med = float(np.median(border)) if border.size else corner_mean
-
-        # Prefer corners; blend a bit of border for stability
-        return 0.75 * corner_mean + 0.25 * border_med
+        bg = estimate_background_rgb_from_array(arr)
+        return float(_rgb_luma(bg))
 
 
 def assign_white_black_plates_by_luma(path_a, path_b):
@@ -329,19 +361,32 @@ def assign_white_black_plates_by_luma(path_a, path_b):
     return path_b, path_a, lb, la
 
 
-def recover_alpha_from_plates(white_img, black_img):
-    """Recover true RGBA from the same subject rendered on pure white and pure black.
+# Residual alpha floor/ceiling after recovery (fraction 0–1).
+# Clears ghost BG from plate noise without eating soft-edge fringe.
+_ALPHA_FLOOR = 2.0 / 255.0
+_ALPHA_CEIL = 1.0 - _ALPHA_FLOOR
+# Minimum measured white−black BG separation before falling back to ideal 255/0.
+_MIN_PLATE_BG_SEP = 32.0
 
-    Compositing model (per channel, 0..255):
-        C_white = α · F + (1 − α) · 255
-        C_black = α · F + (1 − α) · 0  = α · F   (premultiplied RGB)
+
+def recover_alpha_from_plates(white_img, black_img):
+    """Recover true RGBA from the same subject on white-BG and black-BG plates.
+
+    Compositing model (per channel, 0..255), with *measured* plate backgrounds
+    B_w and B_b (estimated from corners/borders; fall back to 255 and 0 when
+    separation is too weak):
+
+        C_white = α · F + (1 − α) · B_w
+        C_black = α · F + (1 − α) · B_b
 
     Therefore:
-        α = 1 − (C_white − C_black) / 255
-        F = C_black / α   (when α > 0)
+        α = 1 − (C_white − C_black) / (B_w − B_b)
+        F = (C_black − (1 − α) · B_b) / α   (when α > 0)
 
-    Channel alphas are averaged (noise-stable). Images must match in size; if not,
-    the black plate is resized to the white plate with LANCZOS.
+    Channel alphas are averaged (noise-stable). Near-zero alpha is floored to
+    fully transparent so slightly off-white/off-black plates do not leave a
+    ghost background. Images must match in size; if not, the black plate is
+    resized to the white plate with LANCZOS.
     """
     white_rgb = white_img.convert('RGB')
     black_rgb = black_img.convert('RGB')
@@ -352,25 +397,46 @@ def recover_alpha_from_plates(white_img, black_img):
     w = np.asarray(white_rgb, dtype=np.float32)
     b = np.asarray(black_rgb, dtype=np.float32)
 
+    # Measure actual plate backgrounds (handles 250-ish white / 5-ish black exports)
+    b_w = estimate_background_rgb_from_array(w)
+    b_b = estimate_background_rgb_from_array(b)
+    denom = b_w - b_b  # per-channel expected C_w − C_b when α = 0
+
+    # If plates are mis-ordered or nearly identical BG, use ideal pure plates
+    if float(np.mean(denom)) < _MIN_PLATE_BG_SEP:
+        b_w = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+        b_b = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        denom = b_w - b_b
+    else:
+        # Avoid division blow-ups on a single weak channel (e.g. tinted BG)
+        denom = np.maximum(denom, _MIN_PLATE_BG_SEP)
+
     # Ideal: C_w >= C_b. Noise can violate this — clamp the difference.
-    delta = np.clip(w - b, 0.0, 255.0)
+    delta = np.clip(w - b, 0.0, None)
+    # Cap at measured empty-BG separation so α cannot go negative from overshoot
+    delta = np.minimum(delta, denom.reshape(1, 1, 3))
 
     # Per-channel alpha, then mean across RGB (more stable than max on noisy plates).
-    a_ch = 1.0 - (delta / 255.0)
+    a_ch = 1.0 - (delta / denom.reshape(1, 1, 3))
     alpha = np.clip(np.mean(a_ch, axis=2), 0.0, 1.0)
 
-    # Un-premultiply from the black plate (already α·F). Blend with white-plate
-    # estimate for mid-alphas to reduce plate noise.
+    # Un-premultiply using measured backgrounds. Blend black/white estimates
+    # for mid-alphas to reduce plate noise.
     a_safe = np.maximum(alpha, 1e-4)[:, :, np.newaxis]
-    fg_black = b / a_safe
-    fg_white = (w - (1.0 - a_safe) * 255.0) / a_safe
+    inv_a = 1.0 - a_safe
+    fg_black = (b - inv_a * b_b.reshape(1, 1, 3)) / a_safe
+    fg_white = (w - inv_a * b_w.reshape(1, 1, 3)) / a_safe
     # Weight toward black plate near full opacity; average more in the fringe.
-    # mid weights: higher when alpha is mid-range
     mid = (4.0 * alpha * (1.0 - alpha))[:, :, np.newaxis]  # 0 at ends, 1 at 0.5
     fg = fg_black * (1.0 - 0.5 * mid) + fg_white * (0.5 * mid)
     fg = np.clip(fg, 0.0, 255.0)
 
-    empty = alpha <= 1e-6
+    # Clean residual ghost BG / force solid cores without harming soft edges
+    empty = alpha <= _ALPHA_FLOOR
+    solid = alpha >= _ALPHA_CEIL
+    alpha = alpha.copy()
+    alpha[empty] = 0.0
+    alpha[solid] = 1.0
     fg[empty] = 0.0
 
     out = np.empty((alpha.shape[0], alpha.shape[1], 4), dtype=np.float32)
